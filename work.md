@@ -345,5 +345,25 @@ device (30-day delete, "over my shoulder", screenshots); 11 protocol v2
 - **Old friendships** are read from state formats 1 and 2 as "pair again"
   (the owner's choice): history kept, nothing sent or hosted, replaced on the
   next pairing with the same device.
-- **Open:** key rotation (11.6); the state's size (rotor writes its storage
+- **Key changes (11.6, the owner: "go on with weekly key rotation").** Neither
+  app had them. Three choices, and why:
+  - *Turns, not a fixed committer.* A commit replaces only its sender's leaf
+    key; if one side always committed, the other's key would never change and
+    reading that device once would last for ever. Turns by epoch parity and
+    fingerprint order also mean two commits can never meet. To give each side
+    a weekly change the epoch moves every half week.
+  - *Prepared, not merged.* MLS has no way back from a merged commit, and a
+    message sealed in the new epoch cannot be opened before the commit. Over
+    a mailbox the order is not ours to keep. So the committer merges on a
+    copy and keeps writing in the old epoch until something from the friend
+    opens in the new one; only then is the copy taken into use.
+  - *The commit rides in an envelope* (`Body::Mls`, there since Stage 2 and
+    unused), so it has an id, is padded, acknowledged and de-duplicated like
+    any message, and a copy that comes twice does not end the session.
+  rotor_core gained `self_update` and `keep_past_epochs` (a local change to
+  the crate taken from Vesper; rooms keep 0, friendships 1).
+- **Found on the way:** `a_screenshot_goes_whole_directly_and_through_relay`
+  failed about once in 40 runs before any of this (a dial reaching a listener
+  between `stop_listeners` and its task being dropped); the test now waits.
+- **Open:** the state's size (rotor writes its storage
   as a JSON array of numbers, about 3.6 bytes a byte).

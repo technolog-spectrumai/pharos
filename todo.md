@@ -48,7 +48,7 @@ Approved and built through Stage 6 (2026-11-05). Decisions (work.md): **D1** pai
 - [x] 11.3 Pairing version 2: the QR is a short code (92 characters); the card and the reply cross a one-time pairing onion; the whole card stays as text
 - [x] 11.4 Saved state format 3; a friendship from before is kept, marked "pair again", and replaced when the two pair again
 - [x] 11.5 Groups: invitation format 2 and redemption version 2, an older invitation says to ask for a new one
-- [ ] 11.6 Weekly key rotation per friendship (not started)
+- [x] 11.6 Key changes: twice a week, in turns (each side's own key weekly); prepared, sent as a message, taken into use when the friend is seen to have it; saved state format 4
 - [ ] 11.7 A run over real Tor (`real-tor.yml`, by hand): pairing by code depends on how fast a new onion becomes reachable
 
 ## Stage 6 — Release

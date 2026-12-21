@@ -125,6 +125,29 @@ saved groups of another suite are refused by name. A sealed message is the
 same size as under the earlier suite (`0x0001`); only key packages and
 welcomes grew (279 → 2,649 and 785 → 5,429 bytes).
 
+**Key changes.** Twice a week (every 302,400 s since the last change, or
+since pairing) the friendship's MLS group moves to a new epoch by a commit
+with an update path and nothing else. The two take turns, so no two changes
+are made at once and each side's own leaf key is replaced weekly: in epoch
+`e` (1 after pairing) the turn is the lower fingerprint's when `e` is odd,
+the higher's when even.
+
+1. The side whose turn it is prepares the commit on a copy of its state and
+   stays in epoch `e`. It sends `Body::Mls(commit)` as an ordinary sealed
+   envelope in epoch `e`, first in every direct session and once into the
+   friend's Relay mailbox, until step 3.
+2. The receiver takes it only if it is the sender's turn, the epoch moves by
+   exactly one and the members are unchanged; it then writes in `e + 1`. It
+   acknowledges the envelope either way. A copy that comes again changes
+   nothing.
+3. When anything from the friend opens in `e + 1`, the sender takes its
+   prepared state into use. If instead the envelope is acknowledged in epoch
+   `e`, the change was refused: it is dropped and due again in half a week.
+
+Both sides keep the message keys of one earlier epoch, so what was sealed in
+`e` and waits in a mailbox still opens after the change. The friendship secret
+(§2) and everything derived from it (§3) do not change.
+
 **Frames** on a stream: `len: u32 BE ‖ bytes`, at most 262144 bytes (room for a sealed image).
 
 **Direct session**: the dialer connects to the friend's rendezvous onion and

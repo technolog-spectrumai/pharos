@@ -108,10 +108,16 @@ post-quantum:
 - **No forward secrecy for the rendezvous derivation**: whoever learns a
   friendship secret can compute that friendship's past and future onions and
   mailbox ids (not past message keys, which MLS ratchets).
-- **No periodic key update.** A friendship's MLS epoch never moves after
-  pairing: messages have forward secrecy (the per-message ratchet), but a
-  device that was read once is not healed by a later key change.
-- **Saved state grew.** A friendship's MLS state is about 90 kB (27 kB under
+- **Key changes heal the message keys, not the addresses.** Twice a week a
+  friendship's MLS keys change, the two taking turns, so each device's own
+  key is replaced weekly: whoever copied a device's state once cannot read
+  what is sealed after its next change. They still hold the friendship
+  secret, which never changes (the next point), and the device key. A change
+  completes only when both have been online; a friend who is away for a month
+  holds it up for a month. The message keys of one earlier epoch are kept, up
+  to half a week, for messages still on their way.
+- **Saved state grew.** A friendship's MLS state is about 90 kB, twice that
+  while a key change waits (27 kB under
   the earlier suite), and the whole state is sealed and saved on every change.
 - **One device per identity.** No multi-device sync.
 - **Groups** (the second tab) is Vesper's room chat over a captain relay; its

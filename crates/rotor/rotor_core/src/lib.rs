@@ -149,6 +149,9 @@ pub struct RotorSession {
     provider: RotorProvider,
     signature_keys: Option<SignatureKeyPair>,
     group_id: Option<GroupId>,
+    /// See [`RotorSession::keep_past_epochs`]. Not part of the exported state:
+    /// the group keeps the number it was created or joined with.
+    past_epochs: usize,
 }
 
 impl RotorSession {
@@ -159,6 +162,7 @@ impl RotorSession {
             provider: RotorProvider::default(),
             signature_keys: None,
             group_id: None,
+            past_epochs: 0,
         })
     }
 
@@ -185,16 +189,26 @@ impl RotorSession {
         }
     }
 
-    fn create_config() -> MlsGroupCreateConfig {
+    /// How many earlier epochs the group this session creates or joins next
+    /// keeps the message keys of, so that an application message sealed
+    /// before a commit still opens after it. 0 (the default) keeps none. Set
+    /// it before `create_group` or `join_from_welcome`; the group remembers.
+    pub fn keep_past_epochs(&mut self, epochs: usize) {
+        self.past_epochs = epochs;
+    }
+
+    fn create_config(&self) -> MlsGroupCreateConfig {
         MlsGroupCreateConfig::builder()
+            .max_past_epochs(self.past_epochs)
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .ciphersuite(Self::ciphersuite())
             .use_ratchet_tree_extension(true)
             .build()
     }
 
-    fn join_config() -> MlsGroupJoinConfig {
+    fn join_config(&self) -> MlsGroupJoinConfig {
         MlsGroupJoinConfig::builder()
+            .max_past_epochs(self.past_epochs)
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
             .build()
@@ -245,7 +259,7 @@ impl RotorSession {
         let group = MlsGroup::new(
             &self.provider,
             signature_keys,
-            &Self::create_config(),
+            &self.create_config(),
             credential_with_key,
         )
         .map_err(rotor_err)?;
@@ -347,6 +361,23 @@ impl RotorSession {
 
     /// Remove a member by device identity (admin action). Returns the remove
     /// commit bytes to broadcast so the other members update their group.
+    /// Replace this member's own leaf key and move the group to a new epoch
+    /// (an MLS commit with an update path and nothing else). Returns the
+    /// commit for the other members; this session has already merged it.
+    /// Whoever read this member's keys before can no longer follow.
+    pub fn self_update(&mut self) -> RotorResult<Vec<u8>> {
+        let mut group = self.load_group()?;
+        let signature_keys = self
+            .signature_keys
+            .as_ref()
+            .ok_or_else(|| "signing keys are missing; cannot update".to_string())?;
+        let bundle = group
+            .self_update(&self.provider, signature_keys, LeafNodeParameters::default())
+            .map_err(rotor_err)?;
+        group.merge_pending_commit(&self.provider).map_err(rotor_err)?;
+        bundle.into_commit().to_bytes().map_err(rotor_err)
+    }
+
     pub fn remove_member(&mut self, identity: &str) -> RotorResult<Vec<u8>> {
         let mut group = self.load_group()?;
 
@@ -430,7 +461,7 @@ impl RotorSession {
         }
 
         let staged_welcome =
-            StagedWelcome::new_from_welcome(&self.provider, &Self::join_config(), welcome, None)
+            StagedWelcome::new_from_welcome(&self.provider, &self.join_config(), welcome, None)
                 .map_err(rotor_err)?;
 
         let group = staged_welcome
@@ -642,6 +673,7 @@ impl RotorSession {
             },
             signature_keys,
             group_id,
+            past_epochs: 0,
         })
     }
 }
@@ -1320,5 +1352,43 @@ mod tests {
         let mut bad_group = good;
         bad_group["group_id"] = serde_json::json!([5, 1]);
         assert!(RotorSession::import_state(&serde_json::to_vec(&bad_group).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_self_update_moves_the_epoch_and_past_epochs_keep_earlier_messages() {
+        let mut alice = RotorSession::new("f".into(), "alice".into()).unwrap();
+        alice.keep_past_epochs(1);
+        alice.create_group().unwrap();
+        let mut bob = RotorSession::new("f".into(), "bob".into()).unwrap();
+        let kp = bob.key_package().unwrap();
+        let (welcome, _) = alice.add_member(&kp).unwrap();
+        // The number is kept across an export, as a card's pending state is.
+        let mut bob = RotorSession::import_state(&bob.export_state().unwrap()).unwrap();
+        bob.keep_past_epochs(1);
+        bob.join_from_welcome(&welcome).unwrap();
+
+        let before = bob.encrypt_app(b"sealed before the update").unwrap();
+        let secret = alice.export_secret("x", b"", 32).unwrap();
+        let commit = alice.self_update().unwrap();
+        assert_eq!(alice.epoch().unwrap(), 2);
+        assert_ne!(alice.export_secret("x", b"", 32).unwrap(), secret);
+        // Sealed in the earlier epoch, it still opens after the commit.
+        assert_eq!(alice.process_message(&before).unwrap().as_deref(), Some(&b"sealed before the update"[..]));
+
+        let late = alice.encrypt_app(b"new epoch").unwrap();
+        assert!(bob.process_message(&late).is_err(), "not before the commit");
+        assert_eq!(bob.process_message(&commit).unwrap(), None);
+        assert_eq!(bob.epoch().unwrap(), 2);
+        assert_eq!(bob.process_message(&late).unwrap().as_deref(), Some(&b"new epoch"[..]));
+        assert_eq!(bob.members().unwrap().len(), 2);
+        // The same commit twice is refused, and changes nothing.
+        assert!(bob.process_message(&commit).is_err());
+        assert_eq!(bob.epoch().unwrap(), 2);
+
+        // Without past epochs (a room), the earlier message is gone.
+        let (mut carol, mut guests) = room("room-past", &["dave"]);
+        let old = guests[0].encrypt_app(b"old").unwrap();
+        carol.self_update().unwrap();
+        assert!(carol.process_message(&old).is_err());
     }
 }

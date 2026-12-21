@@ -176,6 +176,110 @@ async fn a_pairing_onion_is_no_proof_of_who_hosts_it() {
     assert_eq!(alice.friends()[0].name, "Bob");
 }
 
+/// The two of a pair, the one whose turn the first key change is (the lower fingerprint) first.
+fn in_turn_order(a: Node<MemNet>, b: Node<MemNet>) -> (Node<MemNet>, Node<MemNet>) {
+    if a.fingerprint() < b.fingerprint() { (a, b) } else { (b, a) }
+}
+
+/// Twice a week the keys change, the two taking turns, with both online.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_change_in_turns_while_both_are_online() {
+    let (net, t) = (MemNet::default(), T::new());
+    let (a, b) = (node(&net, &t, "Alice"), node(&net, &t, "Bob"));
+    pair_by_text(&a, &b).await;
+    let (first, second) = in_turn_order(a, b);
+    let (f1, f2) = (first.fingerprint(), second.fingerprint());
+    assert_eq!(first.debug_epoch(&f2), Some((1, false)));
+
+    // Not before it is due, and never out of turn.
+    t.add(pharos_node::ROTATE_SECS - 1);
+    assert_eq!((first.rotate_due(), second.rotate_due()), (0, 0));
+    t.add(1);
+    assert_eq!(second.rotate_due(), 0, "not the second's turn");
+    second.tick().await;
+    first.tick().await;
+    assert_eq!(first.debug_epoch(&f2), Some((2, false)), "taken into use: the answer opened in the new epoch");
+    assert_eq!(second.debug_epoch(&f1), Some((2, false)));
+    assert_eq!(first.rotate_due(), 0, "once");
+
+    // Both write in the new epoch.
+    first.send(&f2, "one").await.unwrap();
+    second.send(&f1, "two").await.unwrap();
+    assert_eq!(second.messages(&f1)[0].text, "one");
+    assert_eq!(first.messages(&f2).last().unwrap().text, "two");
+
+    // Half a week on it is the other's turn.
+    t.add(pharos_node::ROTATE_SECS);
+    first.tick().await;
+    assert_eq!(first.rotate_due(), 0);
+    second.tick().await;
+    assert_eq!((first.debug_epoch(&f2), second.debug_epoch(&f1)), (Some((3, false)), Some((3, false))));
+    second.send(&f1, "three").await.unwrap();
+    assert_eq!(status_of(&second, &f1, "three"), Status::Delivered);
+}
+
+/// A key change made while the friend is away waits in their mailbox with the
+/// messages around it; until they have it we write in the old epoch, and what
+/// they write in the new one tells us they do. A restart in between loses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_change_waits_for_a_friend_who_is_away() {
+    let (net, t) = (MemNet::default(), T::new());
+    relay(&net, "relay.onion").await;
+    let (a, b) = (node(&net, &t, "Alice"), node(&net, &t, "Bob"));
+    for n in [&a, &b] {
+        n.set_relay(Some("relay.onion".into())).await.unwrap();
+    }
+    let card = a.my_card().unwrap();
+    assert!(b.scan_card(&card).await.unwrap().reply.is_none());
+    a.poll_pairings().await.unwrap();
+    let (first, second) = in_turn_order(a, b);
+    let (f1, f2) = (first.fingerprint(), second.fingerprint());
+
+    // The second is away (hosts nothing). The first writes, changes keys, writes again.
+    first.send(&f2, "before").await.unwrap();
+    t.add(pharos_node::ROTATE_SECS);
+    first.tick().await;
+    assert_eq!(first.debug_epoch(&f2), Some((1, true)), "prepared, not in use");
+    first.send(&f2, "after").await.unwrap();
+    first.tick().await;
+    assert_eq!(status_of(&first, &f2, "after"), Status::OnRelay);
+
+    // The first restarts with the change still waiting.
+    let saved = first.snapshot();
+    first.stop_listeners();
+    drop(first);
+    let first = node_from(&net, &t, &saved);
+    assert_eq!(first.debug_epoch(&f2), Some((1, true)));
+
+    // The second comes back: both messages and the change, left there once.
+    assert_eq!(second.fetch_mailboxes().await.unwrap(), 3);
+    let texts: Vec<String> = second.messages(&f1).into_iter().map(|m| m.text).collect();
+    assert_eq!(texts, ["before", "after"]);
+    assert_eq!(second.debug_epoch(&f1), Some((2, false)));
+
+    // It writes in the new epoch, into the first's mailbox: the first reads it and moves on.
+    second.send(&f1, "hello from the new epoch").await.unwrap();
+    assert_eq!(first.debug_epoch(&f2), Some((1, true)));
+    first.fetch_mailboxes().await.unwrap();
+    assert_eq!(first.debug_epoch(&f2), Some((2, false)));
+    assert_eq!(first.messages(&f2).last().unwrap().text, "hello from the new epoch");
+    eventually(|| status_of(&first, &f2, "after") == Status::Delivered).await;
+
+    // And on: directly, in the new epoch, both ways.
+    first.refresh_listeners().await.unwrap();
+    second.refresh_listeners().await.unwrap();
+    first.send(&f2, "direct").await.unwrap();
+    assert_eq!(status_of(&first, &f2, "direct"), Status::Delivered);
+    second.send(&f1, "and back").await.unwrap();
+    assert_eq!(status_of(&second, &f1, "and back"), Status::Delivered);
+}
+
+fn node_from(net: &MemNet, t: &T, saved: &[u8]) -> Node<MemNet> {
+    let (n, mut rx) = Node::new(State::from_bytes(saved).unwrap(), net.clone(), t.clock());
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    n
+}
+
 fn status_of(n: &Node<MemNet>, friend: &[u8; 16], text: &str) -> Status {
     n.messages(friend).into_iter().find(|m| m.text == text).unwrap().status
 }
@@ -318,6 +422,9 @@ async fn a_screenshot_goes_whole_directly_and_through_relay() {
 
     // Bob offline: it waits in his mailbox on Relay, whole, and arrives intact.
     bob.stop_listeners();
+    // Hosting ends when the stopped task is dropped, a moment later; a dial
+    // in between would reach a listener nobody reads.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let small = png(50_000);
     let id2 = alice.send_image(&fb, "image/png", small.clone()).await.unwrap();
     assert_eq!(status_of_id(&alice, &fb, &id2), Status::OnRelay);

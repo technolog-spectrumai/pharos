@@ -22,6 +22,12 @@
 //!   Relay is now X" record on the Relay addresses friends know;
 //!   [`Node::lookup`] follows it.
 //!
+//! - **Key changes**: twice a week each friendship's MLS group moves to a new
+//!   epoch, the two taking turns ([`Node::rotate_due`]), so that each side's
+//!   own key is replaced weekly and whoever read a device once is locked out
+//!   again. The change is prepared, sent as a message, and taken into use
+//!   only when the friend is seen to have it.
+//!
 //! State is one serialisable [`State`]; the app saves [`Node::snapshot`] in its
 //! vault whenever an [`Event::Changed`] arrives.
 
@@ -62,6 +68,9 @@ const PAIR_CONNS: usize = 4;
 /// takes a while to become reachable over Tor.
 const PAIR_PATIENCE_SECS: u64 = 120;
 const PAIR_RETRY: Duration = Duration::from_secs(5);
+/// How often a friendship's keys change. The two take turns, so each side's
+/// own key is replaced once a week.
+pub const ROTATE_SECS: u64 = pharos_rendezvous::WEEK_SECS / 2;
 /// What a friend from before the post-quantum suite answers to everything.
 const STALE: &str = "pair again with this friend: the friendship was made by an older Enigma, before post-quantum encryption";
 
@@ -149,7 +158,7 @@ mod v2 {
     }
     impl State {
         pub fn upgrade(self) -> super::State {
-            super::State {
+            v3::State {
                 device: self.device,
                 name: self.name,
                 relay: self.relay,
@@ -157,7 +166,7 @@ mod v2 {
                 friends: self
                     .friends
                     .into_iter()
-                    .map(|f| super::Friend {
+                    .map(|f| v3::Friend {
                         fp: f.fp,
                         name: f.name,
                         device: f.device,
@@ -175,6 +184,70 @@ mod v2 {
                 // Cards shown before the upgrade carry old key packages.
                 pending: vec![],
                 pairing: None,
+            }
+            .upgrade()
+        }
+    }
+}
+
+/// Format 3 (post-quantum, before key changes): the same, and each friendship's
+/// keys are due to change from when it was made.
+mod v3 {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    pub struct Friend {
+        pub fp: Fingerprint,
+        pub name: String,
+        pub device: [u8; 32],
+        pub secret: [u8; 32],
+        pub mls: Vec<u8>,
+        pub relay: Option<String>,
+        pub added_secs: u64,
+        pub last_seen_secs: Option<u64>,
+        pub cursor: i64,
+        pub acks: Vec<MsgId>,
+        pub stale: bool,
+    }
+    #[derive(Serialize, Deserialize)]
+    pub struct State {
+        pub device: [u8; 32],
+        pub name: String,
+        pub relay: Option<String>,
+        pub previous_relay: Vec<String>,
+        pub friends: Vec<Friend>,
+        pub messages: Vec<Message>,
+        pub pending: Vec<Pending>,
+        pub pairing: Option<PairingSeed>,
+    }
+    impl State {
+        pub fn upgrade(self) -> super::State {
+            super::State {
+                device: self.device,
+                name: self.name,
+                relay: self.relay,
+                previous_relay: self.previous_relay,
+                friends: self
+                    .friends
+                    .into_iter()
+                    .map(|f| super::Friend {
+                        fp: f.fp,
+                        name: f.name,
+                        device: f.device,
+                        secret: f.secret,
+                        mls: f.mls,
+                        relay: f.relay,
+                        added_secs: f.added_secs,
+                        last_seen_secs: f.last_seen_secs,
+                        cursor: f.cursor,
+                        acks: f.acks,
+                        stale: f.stale,
+                        rotated_secs: f.added_secs,
+                        next: None,
+                    })
+                    .collect(),
+                messages: self.messages,
+                pending: self.pending,
+                pairing: self.pairing,
             }
         }
     }
@@ -207,6 +280,7 @@ mod v1 {
 /// Marks the saved state's format; format 1 had none.
 const STATE_V2: &[u8; 4] = b"PHS2";
 const STATE_V3: &[u8; 4] = b"PHS3";
+const STATE_V4: &[u8; 4] = b"PHS4";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Friend {
@@ -226,6 +300,30 @@ pub struct Friend {
     /// From before the post-quantum suite: kept with its history, but nothing
     /// is sent or opened until the two pair again.
     stale: bool,
+    /// When the friendship's keys last changed (or it was made).
+    rotated_secs: u64,
+    /// A key change of ours the friend is not yet seen to have.
+    next: Option<Rotation>,
+}
+
+/// A prepared key change: we go on in the current epoch until something from
+/// the friend opens in the new one.
+#[derive(Clone, Serialize, Deserialize)]
+struct Rotation {
+    /// The id of the message that carries the commit.
+    id: MsgId,
+    commit: Vec<u8>,
+    /// The friendship's MLS state with the commit merged.
+    mls: Vec<u8>,
+    /// Left in the friend's Relay mailbox already (once is enough there).
+    on_relay: bool,
+}
+
+/// Whose turn a key change is in `epoch`: the two alternate, the lower
+/// fingerprint in odd epochs (a friendship starts in epoch 1), so no two
+/// changes are ever made at once.
+fn my_turn(me: &Fingerprint, friend: &Fingerprint, epoch: u64) -> bool {
+    (me < friend) == (epoch % 2 == 1)
 }
 
 impl Friend {
@@ -235,7 +333,7 @@ impl Friend {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Pending {
+pub(crate) struct Pending {
     token: [u8; 16],
     mls: Vec<u8>,
     created_secs: u64,
@@ -257,7 +355,7 @@ pub struct State {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct PairingSeed {
+pub(crate) struct PairingSeed {
     secret: [u8; 16],
     created_secs: u64,
 }
@@ -276,8 +374,11 @@ impl State {
         }
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        if let Some(rest) = b.strip_prefix(STATE_V3.as_slice()) {
+        if let Some(rest) = b.strip_prefix(STATE_V4.as_slice()) {
             return Ok(postcard::from_bytes(rest)?);
+        }
+        if let Some(rest) = b.strip_prefix(STATE_V3.as_slice()) {
+            return Ok(postcard::from_bytes::<v3::State>(rest)?.upgrade());
         }
         if let Some(rest) = b.strip_prefix(STATE_V2.as_slice()) {
             return Ok(postcard::from_bytes::<v2::State>(rest)?.upgrade());
@@ -300,7 +401,7 @@ impl State {
         .upgrade())
     }
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = STATE_V3.to_vec();
+        let mut out = STATE_V4.to_vec();
         out.extend(postcard::to_stdvec(self).expect("state encodes"));
         out
     }
@@ -619,10 +720,9 @@ impl<N: Net> Node<N> {
             PairCode::new(&st.key(), st.pairing.as_ref().unwrap().secret)
         };
         self.changed();
-        let me = self.clone();
-        tokio::spawn(async move {
-            let _ = me.refresh_pairing().await;
-        });
+        // Not in the background: a hosting started late could outlive a lock.
+        // If it fails now (Tor not up yet), the next round tries again.
+        let _ = self.refresh_pairing().await;
         Ok(code.to_text())
     }
 
@@ -784,6 +884,8 @@ impl<N: Net> Node<N> {
             cursor: 0,
             acks: vec![],
             stale: false,
+            rotated_secs: now,
+            next: None,
         };
         let mine = ContactCard::new(&key, &st.name, vec![], st.relay.clone(), [0; 16], now)?;
         Ok((friend, PairReply::new(&key, mine, card, welcome)))
@@ -849,6 +951,8 @@ impl<N: Net> Node<N> {
             cursor: 0,
             acks: vec![],
             stale: false,
+            rotated_secs: now,
+            next: None,
         });
         let name = card.body.name.clone();
         drop(st);
@@ -981,10 +1085,86 @@ impl<N: Net> Node<N> {
         let now = (self.inner.clock)();
         let fr = st.live_friend_mut(friend)?;
         let mut f = Friendship::import_state(&fr.mls)?;
-        let o = f.open(ct)?;
+        let o = match f.open(ct) {
+            Ok(o) => o,
+            Err(e) => {
+                // It may be sealed in the epoch of a key change we prepared:
+                // then the friend has the change, and we take it into use.
+                let Some(next) = &fr.next else { return Err(e.into()) };
+                f = Friendship::import_state(&next.mls)?;
+                let o = f.open(ct).map_err(|_| e)?;
+                fr.next = None;
+                fr.rotated_secs = now;
+                o
+            }
+        };
         fr.mls = f.export_state()?;
         fr.last_seen_secs = Some(now);
         Ok(o)
+    }
+
+    // ── key changes ───────────────────────────────────────────────────────────
+
+    /// Prepare a key change for every friendship where it is our turn and
+    /// [`ROTATE_SECS`] have passed since the last one. It is sent by
+    /// [`Node::deliver`], like a message, until the friend is seen to have it.
+    pub fn rotate_due(&self) -> usize {
+        let now = self.now();
+        let mut made = 0;
+        {
+            let mut st = self.st();
+            let me = st.me();
+            for fr in st.friends.iter_mut().filter(|f| !f.stale && f.next.is_none()) {
+                if now.saturating_sub(fr.rotated_secs) < ROTATE_SECS {
+                    continue;
+                }
+                let prepared = (|| {
+                    let f = Friendship::import_state(&fr.mls)?;
+                    if !my_turn(&me, &fr.fp, f.epoch()?) {
+                        return anyhow::Ok(None);
+                    }
+                    let (commit, next) = f.rotate()?;
+                    Ok(Some(Rotation { id: random(), commit, mls: next.export_state()?, on_relay: false }))
+                })();
+                if let Ok(Some(r)) = prepared {
+                    fr.next = Some(r);
+                    made += 1;
+                }
+            }
+        }
+        if made > 0 {
+            self.changed();
+        }
+        made
+    }
+
+    /// The friend's key change, from a message of theirs. Taken only in their
+    /// turn; a copy that comes again, or a change out of turn, changes nothing.
+    fn take_rotation(&self, friend: &Fingerprint, commit: &[u8]) {
+        let now = self.now();
+        let mut st = self.st();
+        let me = st.me();
+        let Ok(fr) = st.live_friend_mut(friend) else { return };
+        let taken = (|| {
+            let mut f = Friendship::import_state(&fr.mls)?;
+            if fr.next.is_some() || my_turn(&me, friend, f.epoch()?) {
+                bail!("not their turn");
+            }
+            f.apply_rotation(commit)?;
+            Ok(f.export_state()?)
+        })();
+        if let Ok(mls) = taken {
+            fr.mls = mls;
+            fr.rotated_secs = now;
+        }
+    }
+
+    /// The epoch of the friendship with `friend`, and whether a key change of
+    /// ours is waiting for them (tests and diagnostics).
+    pub fn debug_epoch(&self, friend: &Fingerprint) -> Option<(u64, bool)> {
+        let st = self.st();
+        let fr = st.friends.iter().find(|f| &f.fp == friend)?;
+        Some((Friendship::import_state(&fr.mls).ok()?.epoch().ok()?, fr.next.is_some()))
     }
 
     /// Handle an opened envelope; returns the id to acknowledge, if any.
@@ -1015,12 +1195,27 @@ impl<N: Net> Node<N> {
                 Some(env.id)
             }
             Body::Ack(ids) => {
+                // Our key change acknowledged in the old epoch (had it been
+                // taken, this would have opened in the new one and `next`
+                // would be gone): the friend refused it. Try again next time.
+                let now = self.now();
+                if let Ok(fr) = self.st().friend_mut(friend) {
+                    if fr.next.as_ref().is_some_and(|n| ids.contains(&n.id)) {
+                        fr.next = None;
+                        fr.rotated_secs = now;
+                    }
+                }
                 for id in ids {
                     self.set_status(&id, Status::Delivered);
                 }
                 None
             }
-            Body::Mls(_) | Body::Ping => None,
+            Body::Mls(commit) => {
+                self.take_rotation(friend, &commit);
+                self.changed();
+                Some(env.id)
+            }
+            Body::Ping => None,
         }
     }
 
@@ -1037,7 +1232,7 @@ impl<N: Net> Node<N> {
                 st.messages.iter().filter(|m| &m.friend == friend && m.status == Status::Queued).cloned().collect();
             (queued, fr.acks.clone(), fr.secret().dial_candidates(friend, self.now()), fr.relay.clone())
         };
-        if queued.is_empty() && acks.is_empty() {
+        if queued.is_empty() && acks.is_empty() && self.rotation_of(friend).is_none() {
             return Ok(());
         }
         // Direct first.
@@ -1057,12 +1252,30 @@ impl<N: Net> Node<N> {
             relay::put_message(&self.inner.net, &p, &id, &token, self.seal(friend, &env)?).await?;
             self.drop_acks(friend, &acks);
         }
+        // A key change waits in the mailbox once, ahead of what follows it.
+        if let Some((env, false)) = self.rotation_of(friend) {
+            relay::put_message(&self.inner.net, &p, &id, &token, self.seal(friend, &env)?).await?;
+            if let Ok(fr) = self.st().friend_mut(friend) {
+                if let Some(n) = fr.next.as_mut().filter(|n| n.id == env.id) {
+                    n.on_relay = true;
+                }
+            }
+            self.changed();
+        }
         for m in &queued {
             let env = self.envelope_of(m)?;
             relay::put_message(&self.inner.net, &p, &id, &token, self.seal(friend, &env)?).await?;
             self.set_status(&m.id, Status::OnRelay);
         }
         Ok(())
+    }
+
+    /// The message that carries our waiting key change to `friend`, and
+    /// whether it is in their Relay mailbox already.
+    fn rotation_of(&self, friend: &Fingerprint) -> Option<(Envelope, bool)> {
+        let st = self.st();
+        let n = st.friends.iter().find(|f| &f.fp == friend)?.next.as_ref()?;
+        Some((Envelope::new(n.id, self.now() * 1000, Body::Mls(n.commit.clone())), n.on_relay))
     }
 
     fn drop_acks(&self, friend: &Fingerprint, sent: &[MsgId]) {
@@ -1077,6 +1290,14 @@ impl<N: Net> Node<N> {
             let env = Envelope::new(random(), self.now() * 1000, Body::Ack(acks.to_vec()));
             write_frame(&mut io, &self.seal(friend, &env)?).await?;
             self.drop_acks(friend, acks);
+        }
+        // Our key change first, in the old epoch; the answer to it opens in the new.
+        if let Some((env, _)) = self.rotation_of(friend) {
+            write_frame(&mut io, &self.seal(friend, &env)?).await?;
+            let reply = tokio::time::timeout(ACK_TIMEOUT, read_frame(&mut io)).await.map_err(|_| anyhow!("no acknowledgement"))??;
+            if let Opened::Message(e) = self.open(friend, &reply)? {
+                self.handle(friend, e);
+            }
         }
         for m in queued {
             let env = self.envelope_of(m)?;
@@ -1246,6 +1467,7 @@ impl<N: Net> Node<N> {
         let _ = self.refresh_listeners().await;
         let _ = self.poll_pairings().await;
         let _ = self.fetch_mailboxes().await;
+        self.rotate_due();
         self.deliver_all().await;
     }
 }
@@ -1307,7 +1529,7 @@ mod tests {
         assert_eq!(s.messages[0].image, None);
         // Saved again, it is the new format, and reads back the same.
         let again = s.to_bytes();
-        assert!(again.starts_with(STATE_V3));
+        assert!(again.starts_with(STATE_V4));
         assert_eq!(State::from_bytes(&again).unwrap().messages, s.messages);
     }
 
@@ -1374,5 +1596,88 @@ mod tests {
         bob.refresh_listeners().await.unwrap();
         alice.send(&bob_fp, "hello again").await.unwrap();
         assert!(bob.messages(&alice.fingerprint()).iter().any(|m| m.text == "hello again"));
+    }
+
+    async fn paired(net: &net::MemNet) -> (Node<net::MemNet>, Node<net::MemNet>) {
+        let (a, b) = (quiet(State::new("Alice"), net), quiet(State::new("Bob"), net));
+        let s = b.scan_card(&a.my_card().unwrap()).await.unwrap();
+        a.accept_reply(&s.reply.unwrap()).unwrap();
+        // The one whose turn the first key change is, first.
+        if a.fingerprint() < b.fingerprint() { (a, b) } else { (b, a) }
+    }
+
+    /// A state saved by the first post-quantum build (format 3) reads as it
+    /// was, with every friendship's key change due from when it was made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_state_saved_before_key_changes_is_read_and_moved_on() {
+        let net = net::MemNet::default();
+        let (first, second) = paired(&net).await;
+        let st = first.st().clone();
+        let old = v3::State {
+            device: st.device,
+            name: st.name.clone(),
+            relay: None,
+            previous_relay: vec![],
+            friends: st
+                .friends
+                .iter()
+                .map(|f| v3::Friend {
+                    fp: f.fp,
+                    name: f.name.clone(),
+                    device: f.device,
+                    secret: f.secret,
+                    mls: f.mls.clone(),
+                    relay: None,
+                    added_secs: 123,
+                    last_seen_secs: None,
+                    cursor: 0,
+                    acks: vec![],
+                    stale: false,
+                })
+                .collect(),
+            messages: vec![],
+            pending: vec![],
+            pairing: None,
+        };
+        let mut bytes = STATE_V3.to_vec();
+        bytes.extend(postcard::to_stdvec(&old).unwrap());
+        let read = State::from_bytes(&bytes).unwrap();
+        assert_eq!((read.friends[0].rotated_secs, read.friends[0].next.is_none()), (123, true));
+        // It still talks to the friend, and its key change is long due.
+        let again = quiet(read, &net);
+        second.refresh_listeners().await.unwrap();
+        again.send(&second.fingerprint(), "still here").await.unwrap();
+        assert_eq!(second.messages(&again.fingerprint())[0].text, "still here");
+        assert_eq!(again.rotate_due(), 1);
+    }
+
+    /// A key change out of turn is not taken, and one the friend refuses is
+    /// given up (to be tried again when next due), not sent for ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_change_out_of_turn_is_ignored_and_a_refused_one_is_dropped() {
+        let net = net::MemNet::default();
+        let (first, second) = paired(&net).await;
+        let (f1, f2) = (first.fingerprint(), second.fingerprint());
+
+        // The second makes one anyway (a build that does not keep the turns).
+        let commit = Friendship::import_state(&second.st().friends[0].mls).unwrap().rotate().unwrap().0;
+        first.take_rotation(&f2, &commit);
+        assert_eq!(first.debug_epoch(&f2), Some((1, false)));
+
+        // The first prepares its own; a second copy of the friendship cannot be made meanwhile.
+        first.st().friends[0].rotated_secs = 0;
+        assert_eq!(first.rotate_due(), 1);
+        assert_eq!(first.rotate_due(), 0);
+        let id = first.st().friends[0].next.as_ref().unwrap().id;
+        // The friend acknowledges it without moving on: sealed in the old epoch.
+        let ack = second.seal(&f1, &Envelope::new([7; 16], 0, Body::Ack(vec![id]))).unwrap();
+        let Opened::Message(env) = first.open(&f2, &ack).unwrap() else { panic!() };
+        first.handle(&f2, env);
+        assert_eq!(first.debug_epoch(&f2), Some((1, false)), "given up");
+        assert_eq!(first.rotate_due(), 0, "until it is due again");
+        // Nothing is broken: they still read each other.
+        second.refresh_listeners().await.unwrap();
+        first.send(&f2, "fine").await.unwrap();
+        assert_eq!(second.messages(&f1)[0].text, "fine");
     }
 }

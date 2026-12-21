@@ -19,6 +19,9 @@ use rotor_core::RotorSession;
 /// The MLS exporter label the friendship secret is taken with.
 pub const FRIENDSHIP_LABEL: &str = "pharos/friendship/v1";
 const NONCE: usize = 24;
+/// Earlier epochs a friendship keeps the message keys of: what was sealed just
+/// before a key change (and waits in a mailbox) still opens after it.
+pub const PAST_EPOCHS: usize = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SealError {
@@ -28,6 +31,8 @@ pub enum SealError {
     Wire(#[from] pharos_wire::WireError),
     #[error("box did not open (wrong key, wrong label, or tampered)")]
     Open,
+    #[error("not a key change for this friendship: {0}")]
+    Rotation(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, SealError>;
@@ -88,6 +93,7 @@ impl Friendship {
     /// Start the group with the friend whose key package we scanned.
     /// Returns the welcome for them.
     pub fn start(&mut self, their_key_package: &[u8]) -> Result<Vec<u8>> {
+        self.session.keep_past_epochs(PAST_EPOCHS);
         self.session.create_group().map_err(mls)?;
         let (welcome, _commit) = self.session.add_member(their_key_package).map_err(mls)?;
         Ok(welcome)
@@ -95,7 +101,41 @@ impl Friendship {
 
     /// Join the group from the welcome the friend sent.
     pub fn join(&mut self, welcome: &[u8]) -> Result<()> {
+        self.session.keep_past_epochs(PAST_EPOCHS);
         self.session.join_from_welcome(welcome).map_err(mls)
+    }
+
+    /// The group's epoch: 1 once the two are paired, one more for every key change.
+    pub fn epoch(&self) -> Result<u64> {
+        self.session.epoch().map_err(mls)
+    }
+
+    /// A key change of ours, prepared and not yet taken: the commit to send
+    /// the friend, and this friendship as it will be once they have it. `self`
+    /// stays in the current epoch, to go on writing and reading until then.
+    pub fn rotate(&self) -> Result<(Vec<u8>, Friendship)> {
+        let mut next = Friendship::import_state(&self.export_state()?)?;
+        let commit = next.session.self_update().map_err(mls)?;
+        Ok((commit, next))
+    }
+
+    /// Take the friend's key change: a commit that moves the group on by one
+    /// epoch and changes nobody but its sender. Anything else is refused and
+    /// leaves the friendship as it was.
+    pub fn apply_rotation(&mut self, commit: &[u8]) -> Result<()> {
+        let mut next = Friendship::import_state(&self.export_state()?)?;
+        let (epoch, members) = (self.epoch()?, self.members()?);
+        if next.session.process_message(commit).map_err(mls)?.is_some() {
+            return Err(SealError::Rotation("it is a message"));
+        }
+        if next.epoch()? != epoch + 1 {
+            return Err(SealError::Rotation("the epoch did not move by one"));
+        }
+        if next.members()? != members {
+            return Err(SealError::Rotation("it changes who is in the friendship"));
+        }
+        *self = next;
+        Ok(())
     }
 
     /// The friendship's long-lived secret. Take it right after pairing and keep it:
@@ -204,5 +244,32 @@ mod tests {
         assert!(open_labelled(&key, b"mailbox/1", &t).is_err());
         assert!(open_labelled(&key, b"x", &[0; 10]).is_err());
         assert_ne!(b, seal_labelled(&key, b"mailbox/1", b"data"), "fresh nonce each time");
+    }
+
+    #[test]
+    fn a_key_change_is_prepared_then_taken_and_nothing_else_passes_for_one() {
+        let (mut alice, mut bob) = pair();
+        assert_eq!((alice.epoch().unwrap(), bob.epoch().unwrap()), (1, 1));
+        let env = |t: &str| Envelope::text([1; 16], 1, t).unwrap();
+        let (commit, mut next) = alice.rotate().unwrap();
+        assert_eq!((alice.epoch().unwrap(), next.epoch().unwrap()), (1, 2));
+
+        // Until Bob has it, Alice writes in the old epoch, and Bob reads it before and after.
+        let before = alice.seal(&env("before")).unwrap();
+        let waiting = alice.seal(&env("waiting in a mailbox")).unwrap();
+        assert_eq!(bob.open(&before).unwrap(), Opened::Message(env("before")));
+        // An application message is not a key change.
+        assert!(matches!(bob.apply_rotation(&waiting), Err(SealError::Rotation(_)) | Err(SealError::Mls(_))));
+        assert_eq!(bob.epoch().unwrap(), 1);
+        bob.apply_rotation(&commit).unwrap();
+        assert_eq!(bob.epoch().unwrap(), 2);
+        assert_eq!(bob.open(&waiting).unwrap(), Opened::Message(env("waiting in a mailbox")));
+        assert!(bob.apply_rotation(&commit).is_err(), "not twice");
+
+        // Bob now writes in the new epoch: only Alice's prepared side opens it.
+        let after = bob.seal(&env("after")).unwrap();
+        assert!(alice.open(&after).is_err());
+        assert_eq!(next.open(&after).unwrap(), Opened::Message(env("after")));
+        assert_ne!(*next.friendship_secret().unwrap().as_bytes(), *alice.friendship_secret().unwrap().as_bytes());
     }
 }
