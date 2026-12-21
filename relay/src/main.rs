@@ -152,10 +152,10 @@ fn code(cfg: &Config, png: Option<&Path>) -> Result<()> {
     let onion = served_onion(cfg).context("no address yet: run `relay serve` once; Tor makes the address then")?;
     let p = page::Page::build(&onion, &cfg.name)?;
     println!("{}\n", p.code);
-    print!("{}", page::qr_terminal(&p.code)?);
+    print!("{}", pharos_qr::terminal(&p.code)?);
     println!("\n{} — {}", cfg.name, p.onion);
     if let Some(f) = png {
-        std::fs::write(f, page::qr_png(&p.code)?)?;
+        std::fs::write(f, pharos_qr::png(&p.code)?)?;
         println!("QR image written to {}", f.display());
     }
     Ok(())

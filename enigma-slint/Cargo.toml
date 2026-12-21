@@ -1,0 +1,47 @@
+[package]
+name = "enigma-slint"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Enigma on Slint: the trial (todo.md, Stage 8) — unlock, friends, one conversation, pairing by code and from a picture"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+# cdylib: what an Android APK loads.
+crate-type = ["lib", "cdylib"]
+
+[[bin]]
+name = "enigma-slint"
+path = "src/main.rs"
+
+[dependencies]
+# Used under GPL-3.0-only (one of Slint's three licences), which combines with
+# AGPL-3.0 (section 13 of both).
+slint = "1.19"
+pharos-node = { path = "../crates/pharos-node", features = ["tor"] }
+pharos-tor = { path = "../crates/pharos-tor" }
+pharos-id = { path = "../crates/pharos-id" }
+pharos-qr = { path = "../crates/pharos-qr", features = ["read"] }
+protasius = { path = "../crates/protasius" }
+gervasius = { path = "../crates/gervasius" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+anyhow = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# "Open a picture" and "Save as PNG" dialogs.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+dirs = "6"
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "1.19", features = ["backend-android-activity-06"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[dev-dependencies]
+tempfile = "3"
+# Drives the window in tests with no display (Slint's own test backend; its
+# API is not yet declared stable, so the version is pinned with Slint's).
+i-slint-backend-testing = "=1.19.1"

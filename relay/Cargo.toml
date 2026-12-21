@@ -18,9 +18,8 @@ pharos-tor = { path = "../crates/pharos-tor" }
 pharos-seal = { path = "../crates/pharos-seal" }
 # The Relay code its page shows (pharos-relay:…).
 pharos-id = { path = "../crates/pharos-id" }
-# Its page: the QR code (encoder only) as a PNG.
-qrcodegen = "1"
-png = "0.18"
+# Its page and `relay code`: the QR code (drawing only).
+pharos-qr = { path = "../crates/pharos-qr" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
@@ -41,6 +40,7 @@ tempfile = "3"
 http-body-util = "0.1"
 # Decodes the served QR image in tests, as a phone camera would.
 rqrr = "0.9"
+png = "0.18"
 
 # Raspberry Pi OS package (6.2): cargo deb -p relay --target aarch64-unknown-linux-gnu
 [package.metadata.deb]

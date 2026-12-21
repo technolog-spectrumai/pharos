@@ -1,0 +1,679 @@
+// Enigma on Slint: the trial window (todo.md, Stage 8).
+// Gate (set up or unlock) → starting (Tor) → friends and one conversation,
+// with "Add a friend" as a page over them.
+
+import { Button, LineEdit, ScrollView, Spinner } from "std-widgets.slint";
+
+export struct FriendRow {
+    id: string,
+    name: string,
+    fingerprint: string,
+    note: string,
+    initial: string,
+    needs-pairing: bool,
+}
+
+export struct MsgRow {
+    id: string,
+    text: string,
+    mine: bool,
+    time: string,
+    status: string,
+}
+
+export enum Screen { gate, starting, main }
+
+global Look {
+    out property <color> back: #0d1117;
+    out property <color> panel: #151b23;
+    out property <color> raised: #1f2733;
+    out property <color> line: #2b3441;
+    out property <color> text: #e6edf3;
+    out property <color> dim: #8b98a8;
+    out property <color> accent: #3fb8af;
+    out property <color> mine: #1d4d4a;
+    out property <color> warn: #e0a458;
+    out property <color> bad: #f0767a;
+}
+
+component Title inherits Text {
+    color: Look.text;
+    font-size: 20px;
+    font-weight: 600;
+}
+
+component Note inherits Text {
+    color: Look.dim;
+    font-size: 13px;
+    wrap: word-wrap;
+}
+
+component Gate inherits Rectangle {
+    in property <bool> exists;
+    in property <bool> busy;
+    in property <string> error;
+    callback unlock(string);
+    callback setup(string, string, string);
+    property <string> name;
+    property <string> again;
+
+    background: Look.back;
+
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: min(root.width - 48px, 380px);
+                spacing: 12px;
+                Title {
+                    text: "Enigma";
+                    font-size: 30px;
+                    horizontal-alignment: center;
+                }
+
+                Note {
+                    horizontal-alignment: center;
+                    text: root.exists ? "Enter your passphrase to open your messages." : "Choose a name your friends will see and a passphrase. The passphrase seals everything on this device; it cannot be recovered.";
+                }
+
+                if !root.exists: LineEdit {
+                    placeholder-text: "Your name";
+                    accessible-label: "Your name";
+                    enabled: !root.busy;
+                    edited(t) => {
+                        root.name = t;
+                    }
+                }
+                pass := LineEdit {
+                    placeholder-text: "Passphrase";
+                    accessible-label: "Passphrase";
+                    input-type: password;
+                    enabled: !root.busy;
+                    accepted => {
+                        if root.exists {
+                            root.unlock(self.text);
+                        }
+                    }
+                }
+
+                if !root.exists: LineEdit {
+                    placeholder-text: "Passphrase again";
+                    accessible-label: "Passphrase again";
+                    input-type: password;
+                    enabled: !root.busy;
+                    edited(t) => {
+                        root.again = t;
+                    }
+                }
+                if !root.exists: Button {
+                    text: root.busy ? "Sealing…" : "Create";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.setup(root.name, pass.text, root.again);
+                    }
+                }
+                if root.exists: Button {
+                    text: root.busy ? "Opening…" : "Unlock";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.unlock(pass.text);
+                    }
+                }
+                Text {
+                    text: root.error;
+                    color: Look.bad;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+component FriendItem inherits Rectangle {
+    in property <FriendRow> friend;
+    in property <bool> chosen;
+    callback open();
+
+    height: 60px;
+    background: root.chosen ? Look.raised : touch.has-hover ? Look.panel.brighter(15%) : transparent;
+    accessible-role: list-item;
+    accessible-label: friend.name;
+    accessible-action-default => {
+        root.open();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.open();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                background: Look.accent.darker(40%);
+                Text {
+                    text: friend.initial;
+                    color: Look.text;
+                    font-weight: 600;
+                    font-size: 16px;
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: friend.name;
+                // The row itself carries the name for a screen reader.
+                accessible-role: none;
+                color: Look.text;
+                font-size: 15px;
+                font-weight: 500;
+                overflow: elide;
+            }
+
+            Text {
+                text: friend.note;
+                color: friend.needs-pairing ? Look.warn : Look.dim;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component Bubble inherits HorizontalLayout {
+    in property <MsgRow> msg;
+    in property <length> room;
+
+    alignment: msg.mine ? end : start;
+    Rectangle {
+        border-radius: 12px;
+        background: msg.mine ? Look.mine : Look.raised;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 4px;
+            Text {
+                text: msg.text;
+                color: Look.text;
+                font-size: 15px;
+                wrap: word-wrap;
+                max-width: max(120px, root.room * 0.72);
+                accessible-label: msg.text;
+            }
+
+            Text {
+                text: msg.status == "" ? msg.time : msg.time + " · " + msg.status;
+                color: Look.dim;
+                font-size: 11px;
+                horizontal-alignment: msg.mine ? right : left;
+            }
+        }
+    }
+}
+
+component Pairing inherits Rectangle {
+    in property <image> qr;
+    in property <string> code;
+    in property <string> note;
+    in property <bool> note-bad;
+    in property <string> reply;
+    in property <bool> busy;
+    callback close();
+    callback take(string);
+    callback from-picture();
+    callback save-qr();
+    callback copy(string);
+
+    background: Look.back;
+
+    ScrollView {
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Button {
+                    text: "‹ Back";
+                    clicked => {
+                        root.close();
+                    }
+                }
+
+                Title {
+                    text: "Add a friend";
+                    vertical-alignment: center;
+                }
+            }
+
+            Note {
+                text: "Show this code to your friend, or scan theirs. It works while Enigma is open, until someone pairs with it or a day passes.";
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 260px;
+                    height: 260px;
+                    background: white;
+                    border-radius: 8px;
+                    if root.code == "": Spinner {
+                        indeterminate: true;
+                        width: 40px;
+                        height: 40px;
+                    }
+                    if root.code != "": Image {
+                        source: root.qr;
+                        width: 244px;
+                        height: 244px;
+                        image-rendering: pixelated;
+                        accessible-role: image;
+                        accessible-label: "Your pairing code as a QR code";
+                    }
+                }
+            }
+
+            Text {
+                text: root.code;
+                color: Look.dim;
+                font-size: 11px;
+                font-family: "monospace";
+                wrap: char-wrap;
+                horizontal-alignment: center;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+                Button {
+                    text: "Copy code";
+                    enabled: root.code != "";
+                    clicked => {
+                        root.copy(root.code);
+                    }
+                }
+
+                Button {
+                    text: "Save as PNG…";
+                    enabled: root.code != "";
+                    clicked => {
+                        root.save-qr();
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Look.line;
+            }
+
+            Title {
+                text: "Your friend's code";
+                font-size: 16px;
+            }
+
+            Note {
+                text: "Paste a pairing code, a card, a reply or a Relay code, or open a picture of its QR code.";
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                theirs := LineEdit {
+                    placeholder-text: "pharos-pair:…";
+                    accessible-label: "Their code";
+                    enabled: !root.busy;
+                    accepted => {
+                        root.take(self.text);
+                    }
+                }
+
+                Button {
+                    text: root.busy ? "Pairing…" : "Add";
+                    primary: true;
+                    enabled: !root.busy && theirs.text != "";
+                    clicked => {
+                        root.take(theirs.text);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "From a picture…";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.from-picture();
+                    }
+                }
+            }
+
+            Text {
+                text: root.note;
+                color: root.note-bad ? Look.bad : Look.accent;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+
+            if root.reply != "": VerticalLayout {
+                spacing: 8px;
+                Note {
+                    text: "Your friend has no Relay, so send them this reply (any way you like). They paste it under \"Your friend's code\".";
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+                    Button {
+                        text: "Copy reply";
+                        clicked => {
+                            root.copy(root.reply);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    in property <Screen> screen: Screen.gate;
+    in property <bool> vault-exists;
+    in property <bool> busy;
+    in property <string> gate-error;
+    in property <string> starting-note;
+    in property <string> my-name;
+    in property <string> my-fingerprint;
+    in property <[FriendRow]> friends;
+    in-out property <string> current;
+    in property <string> current-name;
+    in property <bool> current-stale;
+    in property <[MsgRow]> messages;
+    in-out property <bool> pairing;
+    in property <image> pair-qr;
+    in property <string> pair-code;
+    in property <string> pair-note;
+    in property <bool> pair-note-bad;
+    in property <string> pair-reply;
+    in property <bool> pair-busy;
+
+    callback unlock(string);
+    callback setup(string, string, string);
+    callback lock();
+    callback open-friend(string);
+    callback send(string);
+    callback pairing-opened();
+    callback take-code(string);
+    callback from-picture();
+    callback save-qr();
+
+    // Show the newest message.
+    public function to-end() {
+        talk.content-y = min(0px, talk.visible-height - talk.content-height);
+    }
+
+    function copy(text: string) {
+        clip.text = text;
+        clip.select-all();
+        clip.copy();
+        clip.text = "";
+    }
+
+    property <bool> narrow: root.width < 720px;
+
+    title: "Enigma";
+    preferred-width: 980px;
+    preferred-height: 680px;
+    min-width: 340px;
+    min-height: 480px;
+    background: Look.back;
+
+    // Only a way to the clipboard.
+    clip := TextInput {
+        visible: false;
+        width: 0px;
+        height: 0px;
+    }
+
+    if root.screen == Screen.gate: Gate {
+        exists: root.vault-exists;
+        busy: root.busy;
+        error: root.gate-error;
+        unlock(p) => {
+            root.unlock(p);
+        }
+        setup(n, p, a) => {
+            root.setup(n, p, a);
+        }
+    }
+    if root.screen == Screen.starting: Rectangle {
+        background: Look.back;
+        VerticalLayout {
+            alignment: center;
+            spacing: 16px;
+            HorizontalLayout {
+                alignment: center;
+                Spinner {
+                    indeterminate: true;
+                    width: 44px;
+                    height: 44px;
+                }
+            }
+
+            Note {
+                text: root.starting-note;
+                horizontal-alignment: center;
+            }
+        }
+    }
+    // The list and the conversation: side by side, or one at a time when narrow.
+    Rectangle {
+        visible: root.screen == Screen.main && !root.pairing;
+        Rectangle {
+            visible: !root.narrow || root.current == "";
+            x: 0px;
+            width: root.narrow ? root.width : 300px;
+            height: root.height;
+            background: Look.panel;
+            VerticalLayout {
+                HorizontalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: root.my-name;
+                            color: Look.text;
+                            font-size: 17px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.my-fingerprint;
+                            color: Look.dim;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+
+                    Button {
+                        text: "Lock";
+                        clicked => {
+                            root.lock();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Look.line;
+                }
+
+                ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        for f in root.friends: FriendItem {
+                            friend: f;
+                            chosen: f.id == root.current;
+                            open => {
+                                root.open-friend(f.id);
+                            }
+                        }
+                        if root.friends.length == 0: Note {
+                            text: "No friends yet. Add one with their pairing code.";
+                            horizontal-alignment: center;
+                            height: 80px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding: 14px;
+                    Button {
+                        text: "Add a friend";
+                        primary: true;
+                        clicked => {
+                            root.pairing = true;
+                            root.pairing-opened();
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            visible: !root.narrow;
+            x: 300px;
+            width: 1px;
+            height: root.height;
+            background: Look.line;
+        }
+
+        // The conversation.
+        Rectangle {
+            visible: !root.narrow || root.current != "";
+            x: root.narrow ? 0px : 301px;
+            width: root.width - self.x;
+            height: root.height;
+            background: Look.back;
+            if root.current == "": Note {
+                text: "Choose a friend to read and write.";
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                visible: root.current != "";
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+                    if root.narrow: Button {
+                        text: "‹";
+                        horizontal-stretch: 0;
+                        accessible-label: "Back";
+                        clicked => {
+                            root.open-friend("");
+                        }
+                    }
+                    Title {
+                        horizontal-stretch: 1;
+                        text: root.current-name;
+                        font-size: 17px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Look.line;
+                }
+
+                talk := ScrollView {
+                    VerticalLayout {
+                        alignment: end;
+                        padding: 14px;
+                        spacing: 8px;
+                        for m in root.messages: Bubble {
+                            msg: m;
+                            room: talk.visible-width;
+                        }
+                    }
+                }
+
+                if root.current-stale: Text {
+                    text: "This friend is from before the new keys. Pair again to write to them.";
+                    color: Look.warn;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    draft := LineEdit {
+                        placeholder-text: "Write a message";
+                        accessible-label: "Write a message";
+                        enabled: !root.current-stale;
+                        accepted => {
+                            if self.text != "" {
+                                root.send(self.text);
+                                self.text = "";
+                            }
+                        }
+                    }
+
+                    Button {
+                        text: "Send";
+                        primary: true;
+                        enabled: !root.current-stale && draft.text != "";
+                        clicked => {
+                            root.send(draft.text);
+                            draft.text = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.screen == Screen.main && root.pairing: Pairing {
+        qr: root.pair-qr;
+        code: root.pair-code;
+        note: root.pair-note;
+        note-bad: root.pair-note-bad;
+        reply: root.pair-reply;
+        busy: root.pair-busy;
+        close => {
+            root.pairing = false;
+        }
+        take(t) => {
+            root.take-code(t);
+        }
+        from-picture => {
+            root.from-picture();
+        }
+        save-qr => {
+            root.save-qr();
+        }
+        copy(t) => {
+            root.copy(t);
+        }
+    }
+}

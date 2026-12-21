@@ -11,10 +11,12 @@ members = [
     "crates/pharos-rendezvous",
     "crates/pharos-seal",
     "crates/pharos-id",
+    "crates/pharos-qr",
     "crates/pharos-tor",
     "crates/pharos-node",
     "relay",
     "enigma/src-tauri",
+    "enigma-slint",
 ]
 exclude = [
     "crates/rotor/bindings",

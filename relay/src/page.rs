@@ -24,9 +24,6 @@ use axum::routing::get;
 use axum::Router;
 use std::sync::Arc;
 
-/// Pixels per QR module, and modules of quiet zone around the code.
-const SCALE: usize = 10;
-const QUIET: usize = 4;
 
 const CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -45,7 +42,7 @@ impl Page {
         let c = pharos_id::RelayCode::new(onion, name).map_err(|e| anyhow!("the page's code: {e}"))?;
         let code = c.to_text();
         let onion = c.onion_address();
-        let png = qr_png(&code)?;
+        let png = pharos_qr::png(&code)?;
         let (en, pl) = (html(&EN, &c.name, &onion, &code), html(&PL, &c.name, &onion, &code));
         Ok(Page { code, onion, en, pl, png })
     }
@@ -92,62 +89,6 @@ async fn png(axum::extract::State(p): St) -> Response {
 
 async fn txt(axum::extract::State(p): St) -> Response {
     guarded("text/plain; charset=utf-8", format!("{}\n", p.code))
-}
-
-fn qr(text: &str) -> Result<qrcodegen::QrCode> {
-    qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).map_err(|e| anyhow!("QR code: {e:?}"))
-}
-
-/// The QR code as a greyscale PNG, black on white with a quiet zone.
-pub fn qr_png(text: &str) -> Result<Vec<u8>> {
-    let q = qr(text)?;
-    let n = q.size() as usize;
-    let side = (n + 2 * QUIET) * SCALE;
-    let mut px = vec![255u8; side * side];
-    for y in 0..n {
-        for x in 0..n {
-            if q.get_module(x as i32, y as i32) {
-                for dy in 0..SCALE {
-                    let row = ((y + QUIET) * SCALE + dy) * side;
-                    let col = (x + QUIET) * SCALE;
-                    px[row + col..row + col + SCALE].fill(0);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    {
-        let mut e = png::Encoder::new(&mut out, side as u32, side as u32);
-        e.set_color(png::ColorType::Grayscale);
-        e.set_depth(png::BitDepth::Eight);
-        e.write_header()?.write_image_data(&px)?;
-    }
-    Ok(out)
-}
-
-/// The QR code drawn with half blocks, two module rows per text line, for a
-/// terminal with a dark background (light modules are drawn, as `qrencode -t
-/// UTF8` does).
-pub fn qr_terminal(text: &str) -> Result<String> {
-    let q = qr(text)?;
-    let n = q.size();
-    let q2 = 2; // quiet zone in modules
-    let light = |x: i32, y: i32| !(0..n).contains(&x) || !(0..n).contains(&y) || !q.get_module(x, y);
-    let mut s = String::new();
-    let mut y = -q2;
-    while y < n + q2 {
-        for x in -q2..n + q2 {
-            s.push(match (light(x, y), light(x, y + 1)) {
-                (true, true) => '█',
-                (true, false) => '▀',
-                (false, true) => '▄',
-                (false, false) => ' ',
-            });
-        }
-        s.push('\n');
-        y += 2;
-    }
-    Ok(s)
 }
 
 fn esc(s: &str) -> String {
@@ -362,15 +303,5 @@ mod tests {
     fn a_bad_address_or_name_does_not_make_a_page() {
         assert!(Page::build("not-an-onion", "Pi").is_err());
         assert!(Page::build(&onion(), "  ").is_err());
-    }
-
-    #[test]
-    fn the_terminal_qr_is_square_and_quiet_zoned() {
-        let t = qr_terminal("pharos-relay:TEST").unwrap();
-        let lines: Vec<&str> = t.lines().collect();
-        let w = lines[0].chars().count();
-        assert!(lines.iter().all(|l| l.chars().count() == w));
-        assert!(lines[0].chars().all(|c| c == '█' || c == '▀'), "the top edge is quiet zone");
-        assert!((w + 1) / 2 <= lines.len() + 1 && lines.len() <= (w + 1) / 2 + 1);
     }
 }

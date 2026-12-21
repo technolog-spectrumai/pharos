@@ -1,0 +1,26 @@
+[package]
+name = "pharos-qr"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Pharos: QR codes for Relay codes and pairing codes — drawn as a PNG or in a terminal, and read back from an image"
+license = "AGPL-3.0-only"
+
+[features]
+# Reading a QR code from an image (Enigma). Relay only draws.
+read = ["dep:rqrr", "dep:image"]
+
+[dependencies]
+qrcodegen = "1"
+png = "0.18"
+anyhow = "1"
+rqrr = { version = "0.11", optional = true }
+# Only the formats a phone or a screenshot produces.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[[example]]
+name = "read"
+required-features = ["read"]
