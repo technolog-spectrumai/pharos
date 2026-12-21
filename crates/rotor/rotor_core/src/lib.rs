@@ -5,7 +5,9 @@ use openmls::group::{
 };
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::{MemoryStorage, RustCrypto};
+use openmls_libcrux_crypto::CryptoProvider as RustCrypto;
+use openmls_rust_crypto::MemoryStorage;
+use openmls_traits::signatures::Signer;
 use openmls_traits::OpenMlsProvider;
 use serde::{Deserialize, Serialize};
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
@@ -16,11 +18,34 @@ pub type RotorResult<T> = Result<T, String>;
 /// derived from it below, so swapping the suite here automatically renames
 /// both — the app's build_config.yaml assert compares against the name and
 /// fails the build on drift.
-pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 pub const CIPHERSUITE_NAME: &str = ciphersuite_name(CIPHERSUITE);
+
+/// The refusal for MLS material made under another ciphersuite, most often a
+/// room, invite or saved group from a build before the post-quantum switch.
+pub fn wrong_suite_error(found: Ciphersuite) -> String {
+    format!(
+        "incompatible encryption: this room or invite uses {} but this version of the app \
+         only speaks {}; it was made by an older version and cannot be opened. \
+         Ask the other side to update and create a new room or invite.",
+        ciphersuite_name(found),
+        CIPHERSUITE_NAME
+    )
+}
+
+fn check_suite(found: Ciphersuite) -> RotorResult<()> {
+    if found == CIPHERSUITE {
+        Ok(())
+    } else {
+        Err(wrong_suite_error(found))
+    }
+}
 
 const fn ciphersuite_name(cs: Ciphersuite) -> &'static str {
     match cs {
+        Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519 => {
+            "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519"
+        }
         Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519 => {
             "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519"
         }
@@ -38,16 +63,21 @@ fn rotor_err<E: std::fmt::Display>(err: E) -> String {
     err.to_string()
 }
 
-#[derive(Debug)]
 pub struct RotorProvider {
     crypto: RustCrypto,
     storage: MemoryStorage,
 }
 
+impl std::fmt::Debug for RotorProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotorProvider").finish_non_exhaustive()
+    }
+}
+
 impl Default for RotorProvider {
     fn default() -> Self {
         Self {
-            crypto: RustCrypto::default(),
+            crypto: RustCrypto::new().expect("OS randomness for the libcrux provider"),
             storage: MemoryStorage::default(),
         }
     }
@@ -78,6 +108,39 @@ struct ExportedRotorState {
     storage: Vec<u8>,
     signature_keys: Option<Vec<u8>>,
     group_id: Option<Vec<u8>>,
+}
+
+/// One leaf of the group's ratchet tree, as [`RotorSession::member_leaves`]
+/// lists it: where it sits, whom its credential names, and the key it signs
+/// with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberLeaf {
+    /// The leaf's index in the ratchet tree. It stays the member's while they
+    /// stay; after a removal, someone added later may be given it.
+    pub index: u32,
+    /// The device identity its credential names, as [`RotorSession::members`]
+    /// lists it.
+    pub identity: String,
+    /// The leaf's public signature key (Ed25519 under [`CIPHERSUITE`]), as the
+    /// group authenticated it.
+    pub signature_key: Vec<u8>,
+}
+
+/// Prefix of every label [`RotorSession::sign_with_label`] signs under. MLS
+/// signs its own structures under `"MLS 1.0 "` labels (RFC 9420 §5.1.2); a
+/// prefix of its own means an application signature can never be taken for
+/// a signature on a group message, nor the reverse.
+pub const APP_SIGN_PREFIX: &str = "Rotor app 1.0 ";
+
+/// `SignContent` of RFC 9420 §5.1.2 with [`APP_SIGN_PREFIX`] in place of
+/// `"MLS 1.0 "`: `VLBytes(prefix + label) ‖ VLBytes(content)`.
+fn app_sign_content(label: &str, content: &[u8]) -> RotorResult<Vec<u8>> {
+    let label = format!("{APP_SIGN_PREFIX}{label}");
+    let mut out = VLByteSlice(label.as_bytes())
+        .tls_serialize_detached()
+        .map_err(rotor_err)?;
+    out.extend(VLByteSlice(content).tls_serialize_detached().map_err(rotor_err)?);
+    Ok(out)
 }
 
 pub struct RotorSession {
@@ -157,14 +220,16 @@ impl RotorSession {
     fn load_group(&self) -> RotorResult<MlsGroup> {
         let group_id = self.active_group_id();
 
-        MlsGroup::load(self.provider.storage(), &group_id)
+        let group = MlsGroup::load(self.provider.storage(), &group_id)
             .map_err(rotor_err)?
             .ok_or_else(|| {
                 format!(
                     "session has not joined MLS group {} yet",
                     self.room_slug
                 )
-            })
+            })?;
+        check_suite(group.ciphersuite())?;
+        Ok(group)
     }
 
     pub fn create_group(&mut self) -> RotorResult<()> {
@@ -190,16 +255,8 @@ impl RotorSession {
         Ok(())
     }
 
-    pub fn add_member(&mut self, key_package_bytes: &[u8]) -> RotorResult<(Vec<u8>, Vec<u8>)> {
-        let mut group = self.load_group()?;
-
-        let signature_keys = self
-            .signature_keys
-            .as_ref()
-            .ok_or_else(|| {
-                "signing keys are missing; call create_group() before add_member()".to_string()
-            })?;
-
+    /// Parses and validates a KeyPackage message (its signature and lifetime).
+    fn validated_key_package(&self, key_package_bytes: &[u8]) -> RotorResult<KeyPackage> {
         let key_package_message =
             MlsMessageIn::tls_deserialize_exact(key_package_bytes).map_err(rotor_err)?;
 
@@ -211,6 +268,49 @@ impl RotorSession {
         let key_package = key_package_in
             .validate(self.provider.crypto(), ProtocolVersion::Mls10)
             .map_err(rotor_err)?;
+        check_suite(key_package.ciphersuite())?;
+        Ok(key_package)
+    }
+
+    /// The identity a KeyPackage's credential claims, once the package checks
+    /// out (signature, lifetime). This is the name `members()` will list for
+    /// whoever joins with it.
+    pub fn key_package_identity(&self, key_package_bytes: &[u8]) -> RotorResult<String> {
+        let key_package = self.validated_key_package(key_package_bytes)?;
+        let basic = BasicCredential::try_from(key_package.leaf_node().credential().clone())
+            .map_err(rotor_err)?;
+        String::from_utf8(basic.identity().to_vec()).map_err(rotor_err)
+    }
+
+    /// `add_member`, but only if the KeyPackage's credential names
+    /// `identity`: an application that vouched for someone (a signature by
+    /// their device, a roster) adds exactly that someone, never a package
+    /// that claims another name inside.
+    pub fn add_member_as(
+        &mut self,
+        key_package_bytes: &[u8],
+        identity: &str,
+    ) -> RotorResult<(Vec<u8>, Vec<u8>)> {
+        let claimed = self.key_package_identity(key_package_bytes)?;
+        if claimed != identity {
+            return Err(format!(
+                "the key package is for {claimed:?}, not {identity:?}"
+            ));
+        }
+        self.add_member(key_package_bytes)
+    }
+
+    pub fn add_member(&mut self, key_package_bytes: &[u8]) -> RotorResult<(Vec<u8>, Vec<u8>)> {
+        let mut group = self.load_group()?;
+
+        let signature_keys = self
+            .signature_keys
+            .as_ref()
+            .ok_or_else(|| {
+                "signing keys are missing; call create_group() before add_member()".to_string()
+            })?;
+
+        let key_package = self.validated_key_package(key_package_bytes)?;
 
         let key_packages = vec![key_package];
 
@@ -313,6 +413,21 @@ impl RotorSession {
             MlsMessageBodyIn::Welcome(welcome) => welcome,
             _ => return Err("expected an MLS Welcome message".to_string()),
         };
+        // MLSMessage = version(2) ‖ wire_format(2) ‖ Welcome, and a Welcome
+        // opens with its cipher_suite (RFC 9420 §12.4.3.1); openmls keeps the
+        // accessor crate-private, so read it off the wire.
+        if let Some(raw) = welcome_bytes.get(4..6) {
+            let id = u16::from_be_bytes([raw[0], raw[1]]);
+            match Ciphersuite::try_from(id) {
+                Ok(found) => check_suite(found)?,
+                Err(_) => {
+                    return Err(format!(
+                        "incompatible encryption: unknown ciphersuite 0x{id:04X}; \
+                         this version of the app only speaks {CIPHERSUITE_NAME}"
+                    ))
+                }
+            }
+        }
 
         let staged_welcome =
             StagedWelcome::new_from_welcome(&self.provider, &Self::join_config(), welcome, None)
@@ -396,6 +511,73 @@ impl RotorSession {
             .map_err(rotor_err)
     }
 
+    /// The group's current epoch: 0 when it was created, one more for every
+    /// commit merged since. Secrets from [`Self::export_secret`] belong to one
+    /// epoch, so a caller keying media from them re-exports when this moves.
+    pub fn epoch(&self) -> RotorResult<u64> {
+        Ok(self.load_group()?.epoch().as_u64())
+    }
+
+    /// This session's own leaf index in the ratchet tree.
+    pub fn own_leaf_index(&self) -> RotorResult<u32> {
+        Ok(self.load_group()?.own_leaf_index().u32())
+    }
+
+    /// Every current leaf, in tree order: index, identity and signature key.
+    /// The keys are the ones the group authenticated, so a signature that
+    /// verifies under one of them (see [`Self::verify_with_label`]) was made
+    /// by that member.
+    pub fn member_leaves(&self) -> RotorResult<Vec<MemberLeaf>> {
+        let group = self.load_group()?;
+        group
+            .members()
+            .map(|member| {
+                let basic = BasicCredential::try_from(member.credential).map_err(rotor_err)?;
+                Ok(MemberLeaf {
+                    index: member.index.u32(),
+                    identity: String::from_utf8_lossy(basic.identity()).to_string(),
+                    signature_key: member.signature_key,
+                })
+            })
+            .collect()
+    }
+
+    /// Sign `content` under `label` with this member's leaf signature key, so
+    /// that every other member can check, against [`Self::member_leaves`], that
+    /// this leaf said it (for example, that an out-of-band connection belongs
+    /// to this member). What is signed is [`APP_SIGN_PREFIX`]-labelled
+    /// `SignContent`, never anything MLS would accept as its own.
+    pub fn sign_with_label(&self, label: &str, content: &[u8]) -> RotorResult<Vec<u8>> {
+        // A key pair without a group (after key_package()) is no leaf yet.
+        self.load_group()?;
+        let signature_keys = self
+            .signature_keys
+            .as_ref()
+            .ok_or_else(|| "signing keys are missing; cannot sign".to_string())?;
+        signature_keys
+            .sign(&app_sign_content(label, content)?)
+            .map_err(|e| format!("signing failed: {e:?}"))
+    }
+
+    /// Check a [`Self::sign_with_label`] signature against a leaf's
+    /// `signature_key` (from [`Self::member_leaves`]). Refused unless that key
+    /// signed exactly this `label` and `content`.
+    pub fn verify_with_label(
+        signature_key: &[u8],
+        label: &str,
+        content: &[u8],
+        signature: &[u8],
+    ) -> RotorResult<()> {
+        RustCrypto::new().map_err(rotor_err)?
+            .verify_signature(
+                CIPHERSUITE.signature_algorithm(),
+                &app_sign_content(label, content)?,
+                signature_key,
+                signature,
+            )
+            .map_err(|_| "the signature does not verify".to_string())
+    }
+
     pub fn export_state(&self) -> RotorResult<Vec<u8>> {
         let mut storage = Vec::new();
 
@@ -455,7 +637,7 @@ impl RotorSession {
             room_slug: state.room_slug,
             identity: state.identity,
             provider: RotorProvider {
-                crypto: RustCrypto::default(),
+                crypto: RustCrypto::new().map_err(rotor_err)?,
                 storage,
             },
             signature_keys,
@@ -466,6 +648,64 @@ impl RotorSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn material_from_the_old_suite_is_refused_cleanly() {
+        let mut alice = RotorSession::new("room".into(), "alice".into()).unwrap();
+        alice.create_group().unwrap();
+        let mut bob = RotorSession::new("room".into(), "bob".into()).unwrap();
+        let kp = bob.key_package().unwrap();
+        let (welcome, _commit) = alice.add_member(&kp).unwrap();
+
+        // The same Welcome, relabelled as the pre-0.1.12 suite (0x0001).
+        let mut old = welcome.clone();
+        old[4] = 0x00;
+        old[5] = 0x01;
+        let mut carol = RotorSession::new("room".into(), "carol".into()).unwrap();
+        carol.key_package().unwrap();
+        let err = carol.join_from_welcome(&old).unwrap_err();
+        assert!(err.contains("incompatible encryption"), "{err}");
+        assert!(err.contains("MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519"), "{err}");
+
+        // A KeyPackage made under the old suite is refused, not added.
+        use openmls::prelude::*;
+        use openmls_basic_credential::SignatureKeyPair;
+        let provider = RotorProvider::default();
+        let old_suite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+        let keys = SignatureKeyPair::new(old_suite.signature_algorithm()).unwrap();
+        let cred = CredentialWithKey {
+            credential: BasicCredential::new(b"dave".to_vec()).into(),
+            signature_key: keys.public().into(),
+        };
+        let bundle = KeyPackage::builder()
+            .build(old_suite, &provider, &keys, cred)
+            .unwrap();
+        let old_kp = MlsMessageOut::from(bundle.key_package().clone()).to_bytes().unwrap();
+        let err = alice.add_member(&old_kp).unwrap_err();
+        assert!(err.contains("incompatible encryption"), "{err}");
+        assert_eq!(alice.members().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn add_member_as_adds_only_the_identity_the_package_names() {
+        let mut alice = RotorSession::new("room".into(), "alice".into()).unwrap();
+        alice.create_group().unwrap();
+        let mut bob = RotorSession::new("room".into(), "bob".into()).unwrap();
+        let kp = bob.key_package().unwrap();
+
+        assert_eq!(alice.key_package_identity(&kp).unwrap(), "bob");
+        // Vouched for as someone else: refused, and nobody is added.
+        assert!(alice.add_member_as(&kp, "carol").is_err());
+        assert_eq!(alice.members().unwrap(), vec!["alice".to_string()]);
+        // Vouched for as bob: added.
+        let (welcome, _commit) = alice.add_member_as(&kp, "bob").unwrap();
+        bob.join_from_welcome(&welcome).unwrap();
+        let mut ids = alice.members().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["alice".to_string(), "bob".to_string()]);
+        // Garbage is not a key package.
+        assert!(alice.key_package_identity(b"nope").is_err());
+    }
+
     use super::*;
     use std::ops::Range;
 
@@ -577,7 +817,7 @@ mod tests {
         // The app's build_config.yaml assert compares against this string; a
         // suite that fell through to "UNKNOWN" would fail every build.
         assert_eq!(RotorSession::ciphersuite(), CIPHERSUITE);
-        assert_eq!(CIPHERSUITE_NAME, "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519");
+        assert_eq!(CIPHERSUITE_NAME, "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519");
     }
 
     #[test]
@@ -592,9 +832,86 @@ mod tests {
         assert_eq!(s.remove_member("bob").err(), Some(want.clone()));
         assert_eq!(s.process_message(b"\x00").err(), Some(want.clone()));
         assert_eq!(s.add_member(b"\x00").err(), Some(want.clone()));
+        assert_eq!(s.epoch().err(), Some(want.clone()));
+        assert_eq!(s.own_leaf_index().err(), Some(want.clone()));
+        assert_eq!(s.member_leaves().err(), Some(want.clone()));
         // Having signing keys (from a key package) is not having a group.
         s.key_package().unwrap();
-        assert_eq!(s.encrypt_app(b"hi").err(), Some(want));
+        assert_eq!(s.encrypt_app(b"hi").err(), Some(want.clone()));
+        assert_eq!(s.sign_with_label("x", b"y").err(), Some(want));
+    }
+
+    #[test]
+    fn epoch_and_leaves_follow_the_group() {
+        let (mut alice, mut guests) = room("room-leaves", &["bob", "carol"]);
+        // Created at 0, one commit per add.
+        assert_eq!(alice.epoch().unwrap(), 2);
+        for g in &guests {
+            assert_eq!(g.epoch().unwrap(), 2);
+        }
+        assert_eq!(alice.own_leaf_index().unwrap(), 0);
+        assert_eq!(guests[0].own_leaf_index().unwrap(), 1);
+        assert_eq!(guests[1].own_leaf_index().unwrap(), 2);
+
+        // Everyone lists the same leaves, and each leaf's key is the one its
+        // owner signs with.
+        let leaves = alice.member_leaves().unwrap();
+        assert_eq!(leaves, guests[0].member_leaves().unwrap());
+        assert_eq!(leaves, guests[1].member_leaves().unwrap());
+        let ids: Vec<_> = leaves.iter().map(|l| (l.index, l.identity.as_str())).collect();
+        assert_eq!(ids, vec![(0, "alice"), (1, "bob"), (2, "carol")]);
+        let sig = guests[1].sign_with_label("leaf", b"mine").unwrap();
+        RotorSession::verify_with_label(&leaves[2].signature_key, "leaf", b"mine", &sig).unwrap();
+
+        // A removal is a commit: the epoch moves on and the leaf is gone.
+        let commit = alice.remove_member("carol").unwrap();
+        assert_eq!(guests[0].process_message(&commit).unwrap(), None);
+        assert_eq!(alice.epoch().unwrap(), 3);
+        assert_eq!(guests[0].epoch().unwrap(), 3);
+        let ids: Vec<_> = guests[0]
+            .member_leaves()
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.index, l.identity))
+            .collect();
+        assert_eq!(ids, vec![(0, "alice".to_string()), (1, "bob".to_string())]);
+        // The exporter moved with the epoch.
+        assert_eq!(
+            alice.export_secret("x", b"", 32).unwrap(),
+            guests[0].export_secret("x", b"", 32).unwrap()
+        );
+        assert_ne!(
+            alice.export_secret("x", b"", 32).unwrap(),
+            guests[1].export_secret("x", b"", 32).unwrap(),
+            "the removed leaf is left on the old epoch"
+        );
+    }
+
+    #[test]
+    fn a_label_signature_verifies_only_for_its_signer_label_and_content() {
+        let (alice, guests) = room("room-sign", &["bob"]);
+        let leaves = guests[0].member_leaves().unwrap();
+        let (alice_key, bob_key) = (&leaves[0].signature_key, &leaves[1].signature_key);
+        let sig = alice.sign_with_label("enigma/test", b"content").unwrap();
+        assert_eq!(sig.len(), 64, "Ed25519");
+
+        RotorSession::verify_with_label(alice_key, "enigma/test", b"content", &sig).unwrap();
+        // Another member's key, another label, other content: refused.
+        assert!(RotorSession::verify_with_label(bob_key, "enigma/test", b"content", &sig).is_err());
+        assert!(RotorSession::verify_with_label(alice_key, "enigma/other", b"content", &sig).is_err());
+        assert!(RotorSession::verify_with_label(alice_key, "enigma/test", b"contend", &sig).is_err());
+        // Moving bytes between label and content changes what was signed.
+        assert!(RotorSession::verify_with_label(alice_key, "enigma/testc", b"ontent", &sig).is_err());
+        let mut bad = sig.clone();
+        bad[10] ^= 1;
+        assert!(RotorSession::verify_with_label(alice_key, "enigma/test", b"content", &bad).is_err());
+        assert!(RotorSession::verify_with_label(alice_key, "enigma/test", b"content", &sig[..63]).is_err());
+        assert!(RotorSession::verify_with_label(b"short", "enigma/test", b"content", &sig).is_err());
+
+        // What is signed is labelled apart from MLS's own "MLS 1.0 " labels.
+        let signed = app_sign_content("enigma/test", b"content").unwrap();
+        assert!(signed.windows(APP_SIGN_PREFIX.len()).any(|w| w == APP_SIGN_PREFIX.as_bytes()));
+        assert!(!signed.windows(8).any(|w| w == b"MLS 1.0 "));
     }
 
     #[test]
