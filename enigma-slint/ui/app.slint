@@ -19,6 +19,8 @@ export struct MsgRow {
     mine: bool,
     time: string,
     status: string,
+    has-picture: bool,
+    picture: image,
 }
 
 export enum Screen { gate, starting, main }
@@ -207,7 +209,16 @@ component Bubble inherits HorizontalLayout {
         VerticalLayout {
             padding: 10px;
             spacing: 4px;
-            Text {
+            if msg.has-picture: Image {
+                property <length> wide: min(msg.picture.width * 1px, min(360px, max(120px, root.room * 0.72)));
+                source: msg.picture;
+                width: self.wide;
+                height: msg.picture.width > 0 ? self.wide * msg.picture.height / msg.picture.width : 0px;
+                image-fit: contain;
+                accessible-role: image;
+                accessible-label: "Picture";
+            }
+            if !msg.has-picture: Text {
                 text: msg.text;
                 color: Look.text;
                 font-size: 15px;
@@ -404,6 +415,7 @@ export component AppWindow inherits Window {
     in property <string> current-name;
     in property <bool> current-stale;
     in property <[MsgRow]> messages;
+    in property <string> talk-note;
     in-out property <bool> pairing;
     in property <image> pair-qr;
     in property <string> pair-code;
@@ -417,6 +429,7 @@ export component AppWindow inherits Window {
     callback lock();
     callback open-friend(string);
     callback send(string);
+    callback send-picture();
     callback pairing-opened();
     callback take-code(string);
     callback from-picture();
@@ -624,9 +637,24 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                     horizontal-alignment: center;
                 }
+                if root.talk-note != "": Text {
+                    text: root.talk-note;
+                    color: Look.bad;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
                 HorizontalLayout {
                     padding: 12px;
                     spacing: 10px;
+                    Button {
+                        text: "Picture…";
+                        enabled: !root.current-stale;
+                        clicked => {
+                            root.send-picture();
+                        }
+                    }
+
                     draft := LineEdit {
                         placeholder-text: "Write a message";
                         accessible-label: "Write a message";

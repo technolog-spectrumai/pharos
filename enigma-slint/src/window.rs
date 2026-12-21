@@ -37,6 +37,12 @@ struct Ctx {
     stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+thread_local! {
+    /// Decoded pictures of the open session, by message id. Main thread only
+    /// (a Slint image does not cross threads); emptied on lock.
+    static PICTURES: std::cell::RefCell<std::collections::HashMap<String, slint::Image>> = Default::default();
+}
+
 impl Ctx {
     fn ui(&self, f: impl FnOnce(AppWindow) + Send + 'static) {
         let _ = self.ui.upgrade_in_event_loop(f);
@@ -72,10 +78,12 @@ pub fn run(opts: Options) -> Result<()> {
         }
         c.vault.lock();
         c.current.lock().unwrap().clear();
+        PICTURES.with(|p| p.borrow_mut().clear());
         let ui = w.unwrap();
         ui.set_friends(ModelRc::default());
         ui.set_messages(ModelRc::default());
         ui.set_current("".into());
+        ui.set_talk_note("".into());
         ui.set_pairing(false);
         ui.set_pair_code("".into());
         ui.set_pair_reply("".into());
@@ -181,7 +189,8 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
             ui.set_current_name(friend.as_ref().map(|f| f.name.clone()).unwrap_or_default().into());
             ui.set_current_stale(friend.is_some_and(|f| f.needs_pairing));
             ui.set_current(id.clone());
-            ui.set_messages(msg_rows(engine::msg_lines(&n, &id)));
+            ui.set_talk_note("".into());
+            ui.set_messages(msg_rows(engine::msg_lines(&n, &id), &n));
             later_to_end(&ui);
         });
 
@@ -191,7 +200,8 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
             let Ok(fp) = parse_fp(&id) else { return };
             if n.queue(&fp, text.trim()).is_ok() {
                 let ui = c1.ui.unwrap();
-                ui.set_messages(msg_rows(engine::msg_lines(&n, &id)));
+                ui.set_talk_note("".into());
+                ui.set_messages(msg_rows(engine::msg_lines(&n, &id), &n));
                 later_to_end(&ui);
                 // Delivery can take a minute over Tor; its outcome arrives as an event.
                 let n = n.clone();
@@ -199,6 +209,31 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
                     let _ = n.deliver(&fp).await;
                 });
             }
+        });
+
+        // A picture: chosen, made small enough off the main thread, then sent
+        // like a text. It shows through the engine's own message event.
+        let (c1, n) = (c.clone(), node.clone());
+        ui.on_send_picture(move || {
+            let id = c1.current.lock().unwrap().clone();
+            let Ok(fp) = parse_fp(&id) else { return };
+            c1.ui.unwrap().set_talk_note("".into());
+            let (c2, n) = (c1.clone(), n.clone());
+            c1.rt.spawn(async move {
+                let Some(path) = pick_picture("A picture to send").await else { return };
+                let fitted = tokio::task::spawn_blocking(move || engine::fit_picture_file(&path)).await;
+                let queued = match fitted {
+                    Ok(Ok(f)) => n.queue_image(&fp, f.mime, f.data).map(|_| ()),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(anyhow::anyhow!("the picture could not be read")),
+                };
+                match queued {
+                    Ok(()) => {
+                        let _ = n.deliver(&fp).await;
+                    }
+                    Err(e) => c2.ui(move |ui| ui.set_talk_note(sentence(&e).into())),
+                }
+            });
         });
 
         let (c1, n) = (c.clone(), node.clone());
@@ -230,7 +265,7 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
         ui.on_from_picture(move || {
             let (c2, n) = (c1.clone(), n.clone());
             c1.rt.spawn(async move {
-                let Some(path) = pick_picture().await else { return };
+                let Some(path) = pick_picture("A picture of a QR code").await else { return };
                 match tokio::task::spawn_blocking(move || engine::read_picture(&path)).await {
                     Ok(Ok(text)) => {
                         let c3 = c2.clone();
@@ -308,10 +343,11 @@ fn show_messages<N: Net>(ctx: &Arc<Ctx>, node: &Node<N>, to_end: bool) {
         return;
     }
     let lines = engine::msg_lines(node, &id);
+    let node = node.clone();
     ctx.ui(move |ui| {
         // The conversation may have changed while this was on its way.
         if ui.get_current() == id.as_str() {
-            ui.set_messages(msg_rows(lines));
+            ui.set_messages(msg_rows(lines, &node));
             if to_end {
                 later_to_end(&ui);
             }
@@ -337,9 +373,33 @@ fn friend_rows(lines: Vec<FriendLine>) -> ModelRc<FriendRow> {
     ModelRc::new(VecModel::from(rows))
 }
 
-fn msg_rows(lines: Vec<MsgLine>) -> ModelRc<MsgRow> {
-    let rows: Vec<MsgRow> = lines.into_iter().map(|m| MsgRow { id: m.id.into(), text: m.text.into(), mine: m.mine, time: m.time.into(), status: m.status.into() }).collect();
+/// Rows for the conversation; main thread. A picture is decoded the first
+/// time it is shown and kept until lock.
+fn msg_rows<N: Net>(lines: Vec<MsgLine>, node: &Node<N>) -> ModelRc<MsgRow> {
+    rows_with(lines, |id| engine::picture_bytes(node, id))
+}
+
+fn rows_with(lines: Vec<MsgLine>, bytes: impl Fn(&str) -> Option<Vec<u8>>) -> ModelRc<MsgRow> {
+    let rows: Vec<MsgRow> = lines
+        .into_iter()
+        .map(|m| {
+            let picture = if m.picture { picture(&m.id, &bytes) } else { None };
+            // A picture that is gone or cannot be read is said in words.
+            let text = if m.picture && picture.is_none() { "[a picture that cannot be shown]".into() } else { m.text };
+            MsgRow { id: m.id.into(), text: text.into(), mine: m.mine, time: m.time.into(), status: m.status.into(), has_picture: picture.is_some(), picture: picture.unwrap_or_default() }
+        })
+        .collect();
     ModelRc::new(VecModel::from(rows))
+}
+
+fn picture(id: &str, bytes: &impl Fn(&str) -> Option<Vec<u8>>) -> Option<slint::Image> {
+    if let Some(known) = PICTURES.with(|p| p.borrow().get(id).cloned()) {
+        return Some(known);
+    }
+    let (w, h, rgba) = engine::show_picture(&bytes(id)?).ok()?;
+    let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&rgba, w, h));
+    PICTURES.with(|p| p.borrow_mut().insert(id.to_string(), img.clone()));
+    Some(img)
 }
 
 fn grey_image(side: usize, grey: &[u8]) -> slint::Image {
@@ -366,8 +426,8 @@ fn sentence(e: &anyhow::Error) -> String {
 }
 
 #[cfg(not(target_os = "android"))]
-async fn pick_picture() -> Option<PathBuf> {
-    let f = rfd::AsyncFileDialog::new().set_title("A picture of a QR code").add_filter("Pictures", &["png", "jpg", "jpeg", "webp"]).pick_file().await?;
+async fn pick_picture(title: &str) -> Option<PathBuf> {
+    let f = rfd::AsyncFileDialog::new().set_title(title).add_filter("Pictures", &["png", "jpg", "jpeg", "webp"]).pick_file().await?;
     Some(f.path().to_path_buf())
 }
 
@@ -379,7 +439,7 @@ async fn pick_save() -> Option<PathBuf> {
 
 // Android has no file dialog here yet: Stage 9 (the system picker, by JNI).
 #[cfg(target_os = "android")]
-async fn pick_picture() -> Option<PathBuf> {
+async fn pick_picture(_title: &str) -> Option<PathBuf> {
     None
 }
 
@@ -446,8 +506,21 @@ mod tests {
         assert_eq!(*opened.borrow(), "0a");
 
         ui.set_current("0a".into());
-        ui.set_messages(msg_rows(vec![MsgLine { id: "01".into(), text: "hello there".into(), mine: false, time: "10:00".into(), status: "".into() }]));
+        let hello = MsgLine { id: "01".into(), text: "hello there".into(), mine: false, time: "10:00".into(), status: "".into(), picture: false };
+        // Two pictures: one that decodes, one whose bytes are gone.
+        let shot = MsgLine { id: "02".into(), text: "".into(), mine: true, time: "10:01".into(), status: "delivered".into(), picture: true };
+        let lost = MsgLine { id: "03".into(), picture: true, ..shot.clone() };
+        let png = pharos_qr::png("a picture").unwrap();
+        ui.set_messages(rows_with(vec![hello, shot, lost], |id| (id == "02").then(|| png.clone())));
         assert_eq!(ElementHandle::find_by_accessible_label(&ui, "hello there").count(), 1);
+        assert_eq!(ElementHandle::find_by_accessible_label(&ui, "Picture").count(), 1);
+        assert_eq!(ElementHandle::find_by_accessible_label(&ui, "[a picture that cannot be shown]").count(), 1);
+
+        let asked = Rc::new(RefCell::new(0));
+        let a = asked.clone();
+        ui.on_send_picture(move || *a.borrow_mut() += 1);
+        one(&ui, "Picture…").invoke_accessible_default_action();
+        assert_eq!(*asked.borrow(), 1);
 
         // A friend from before the new keys cannot be written to.
         ui.set_current_stale(true);

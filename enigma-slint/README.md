@@ -8,16 +8,19 @@ does not touch the Tauri Enigma's.
 
 It has: set up or unlock, the friends list, one conversation, and "Add a
 friend" — your pairing code as a QR code (shown, saved as a PNG), a friend's
-code pasted or read from a picture (PNG, JPEG, WebP).
+code pasted or read from a picture (PNG, JPEG, WebP) — and small pictures
+in a conversation: "Picture…" takes a file, shrinks it to at most 192 KiB
+(the protocol's limit) and sends it whole. A picture is always encoded anew,
+so what a camera writes beside the pixels (place, time, device) is not sent.
 
-It does not have yet: QR by camera, pictures in a conversation, the Relay
+It does not have yet: QR by camera, pasting a picture, the Relay
 settings, Polish, idle lock, the panic code, the wipe after wrong
 passphrases. Do not keep anything in it that matters.
 
 ## Run
 
 ```sh
-cargo run -p enigma-slint --release -- --demo     # no Tor: a friend "Ada" in the same process answers
+cargo run -p enigma-slint --release -- --demo     # no Tor: a friend "Ada" in the same process answers (ask her for a "picture")
 cargo run -p enigma-slint --release               # over Tor
 cargo run -p enigma-slint --release -- --data DIR # keep the profile in DIR
 ```
@@ -47,7 +50,7 @@ ANDROID_HOME=… ANDROID_NDK_ROOT=… cargo apk build --lib --release  # release
 
 The APK installs beside Enigma27 under its own name ("Enigma27 Slint
 trial", `com.spectrumaipl.enigma.slinttrial`). On Android "From a picture…"
-and "Save as PNG…" do nothing yet.
+"Picture…" and "Save as PNG…" do nothing yet.
 
 ## Licence
 

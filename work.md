@@ -414,9 +414,20 @@ package with its own profile folder, so nothing of the Tauri Enigma changes.
   - *Windows.* Not built.
   - *The guards.* Wipe after wrong passphrases, panic code, idle lock,
     notifications, EN/PL (Slint has `@tr` with bundled translations), the
-    Orbitron face, pictures in a conversation: Stage 9.
+    Orbitron face, pasting a picture: Stage 9.
 - **Third-party notices.** `scripts/third_party.mjs` reads `cargo metadata`,
   which resolves features for the whole workspace at once; with
   `enigma-slint` in it, Relay's list gained the picture-reading crates
   (622 → 638) although a `-p relay` build does not compile them. The lists
   are now a superset, not exact.
+- **Pictures (the owner: "allow to send very small images").** The engine
+  already carried them (192 KiB, whole, PNG/JPEG/WebP); the trial window now
+  sends and shows them. Shrinking follows `enigma/src/friends/shrink.ts`
+  (quality down, then size) with two differences: the result is a JPEG, not
+  a WebP (the Rust encoder for WebP is lossless only, so far larger), and a
+  picture is *always* encoded anew — the Tauri window sends a small file as
+  it is, EXIF and all; here a test plants a place name in a JPEG and checks
+  it is gone. A friend's picture is decoded with bounds on its claimed size,
+  shown at 1024 pixels at most, kept decoded until lock. Not driven in the
+  window: the file dialog itself.
+

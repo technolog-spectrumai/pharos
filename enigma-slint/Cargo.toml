@@ -23,6 +23,9 @@ pharos-node = { path = "../crates/pharos-node", features = ["tor"] }
 pharos-tor = { path = "../crates/pharos-tor" }
 pharos-id = { path = "../crates/pharos-id" }
 pharos-qr = { path = "../crates/pharos-qr", features = ["read"] }
+pharos-wire = { path = "../crates/pharos-wire" }
+# Pictures in a conversation: shrink one to send, decode one to show.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 protasius = { path = "../crates/protasius" }
 gervasius = { path = "../crates/gervasius" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
@@ -45,6 +48,7 @@ slint-build = "1.19"
 
 [dev-dependencies]
 tempfile = "3"
+pharos-wire = { path = "../crates/pharos-wire" }
 # Drives the window in tests with no display (Slint's own test backend; its
 # API is not yet declared stable, so the version is pinned with Slint's).
 i-slint-backend-testing = "=1.19.1"

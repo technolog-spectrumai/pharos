@@ -179,6 +179,103 @@ pub fn read_picture(path: &Path) -> Result<String> {
     pharos_qr::read_image(&std::fs::read(path)?)
 }
 
+/// A picture made small enough to send.
+#[derive(Debug)]
+pub struct Fitted {
+    pub mime: &'static str,
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The longest side a sent picture keeps, and the one below which shrinking gives up.
+const SEND_SIDE: u32 = 1920;
+const MIN_SIDE: u32 = 160;
+const QUALITIES: [u8; 5] = [86, 76, 66, 56, 46];
+/// The longest side a picture is shown at.
+const SHOW_SIDE: u32 = 1024;
+
+/// Decode with bounds: a picture comes from a friend, and a small file can
+/// claim to be enormous.
+fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|_| anyhow!("not a PNG, JPEG or WebP picture"))?;
+    let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|_| anyhow!("the picture could not be read"))?;
+    img.apply_orientation(turn);
+    Ok(img)
+}
+
+/// Make a picture small enough to send whole (`pharos_wire::MAX_IMAGE_BYTES`,
+/// 192 KiB), as `enigma/src/friends/shrink.ts` does: quality steps down
+/// first, then the size. It is always encoded anew, so nothing a camera wrote
+/// beside the pixels (place, time, device) is sent. A small PNG stays a PNG;
+/// anything else becomes a JPEG on white.
+pub fn fit_picture(bytes: &[u8]) -> Result<Fitted> {
+    let max = pharos_wire::MAX_IMAGE_BYTES;
+    let img = decode(bytes)?;
+    let (w0, h0) = (img.width(), img.height());
+    if bytes.starts_with(b"\x89PNG") && w0.max(h0) <= SEND_SIDE {
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png)?;
+        if out.get_ref().len() <= max {
+            return Ok(Fitted { mime: "image/png", data: out.into_inner(), width: w0, height: h0 });
+        }
+    }
+    // JPEG has no transparency: put the picture on white.
+    let mut flat = image::RgbImage::from_pixel(w0, h0, image::Rgb([255, 255, 255]));
+    for (to, from) in flat.pixels_mut().zip(img.to_rgba8().pixels()) {
+        let a = from[3] as u32;
+        for c in 0..3 {
+            to[c] = ((from[c] as u32 * a + 255 * (255 - a)) / 255) as u8;
+        }
+    }
+    let mut scale = (SEND_SIDE as f64 / w0.max(h0) as f64).min(1.0);
+    loop {
+        let (w, h) = (((w0 as f64 * scale).round() as u32).max(1), ((h0 as f64 * scale).round() as u32).max(1));
+        let sized = if (w, h) == (w0, h0) { flat.clone() } else { image::imageops::resize(&flat, w, h, image::imageops::FilterType::Lanczos3) };
+        for q in QUALITIES {
+            let mut data = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, q).encode_image(&sized)?;
+            if data.len() <= max {
+                return Ok(Fitted { mime: "image/jpeg", data, width: w, height: h });
+            }
+        }
+        scale *= 0.75;
+        if (w0.max(h0) as f64 * scale) < MIN_SIDE as f64 {
+            bail!("the picture is too large to send");
+        }
+    }
+}
+
+/// A picture file made sendable.
+pub fn fit_picture_file(path: &Path) -> Result<Fitted> {
+    let size = std::fs::metadata(path).map_err(|e| anyhow!("cannot open the picture: {e}"))?.len();
+    if size > PICTURE_MAX {
+        bail!("the picture is too large (over 32 MiB)");
+    }
+    fit_picture(&std::fs::read(path)?)
+}
+
+/// A message's picture as pixels to show: width, height, RGBA.
+pub fn show_picture(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let img = decode(bytes)?;
+    let img = if img.width().max(img.height()) > SHOW_SIDE { img.thumbnail(SHOW_SIDE, SHOW_SIDE) } else { img };
+    let rgba = img.to_rgba8();
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// The bytes of a message's picture (`id` as in [`MsgLine`]).
+pub fn picture_bytes<N: Net>(node: &Node<N>, id: &str) -> Option<Vec<u8>> {
+    Some(node.image(&parse_fp(id).ok()?)?.1)
+}
+
 /// A friend, as the list shows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FriendLine {
@@ -199,6 +296,8 @@ pub struct MsgLine {
     pub mine: bool,
     pub time: String,
     pub status: String,
+    /// A picture: its bytes come from [`picture_bytes`].
+    pub picture: bool,
 }
 
 pub fn friend_lines<N: Net>(node: &Node<N>) -> Vec<FriendLine> {
@@ -224,7 +323,8 @@ pub fn msg_lines<N: Net>(node: &Node<N>, friend: &str) -> Vec<MsgLine> {
         .into_iter()
         .map(|m| MsgLine {
             id: pharos_node::hex(&m.id),
-            text: if m.image.is_some() { "[picture]".into() } else { m.text },
+            picture: m.image.is_some(),
+            text: m.text,
             mine: m.status != Status::Received,
             time: clock_time(m.sent_ms),
             status: status_word(m.status).into(),
@@ -250,7 +350,7 @@ fn clock_time(ms: u64) -> String {
 }
 
 /// `--demo`: a friend living in this process, on a network in memory. She
-/// pairs by card and answers every message.
+/// pairs by card and answers every message; asked for a "picture" she sends one.
 pub mod demo {
     use super::*;
     use pharos_node::net::MemNet;
@@ -284,7 +384,16 @@ pub mod demo {
                         let a = a.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(900)).await;
-                            let _ = a.send(&m.friend, &format!("Got it: \u{201c}{}\u{201d}", m.text)).await;
+                            if m.image.is_some() {
+                                let _ = a.send(&m.friend, "A picture. Thank you.").await;
+                            } else if m.text.to_lowercase().contains("picture") {
+                                // Ask Ada for a picture and she sends one.
+                                if let Ok(png) = pharos_qr::png(&m.text) {
+                                    let _ = a.send_image(&m.friend, "image/png", png).await;
+                                }
+                            } else {
+                                let _ = a.send(&m.friend, &format!("Got it: \u{201c}{}\u{201d}", m.text)).await;
+                            }
                         });
                     }
                     _ => {}
