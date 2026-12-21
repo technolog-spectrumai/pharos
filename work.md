@@ -431,3 +431,28 @@ package with its own profile folder, so nothing of the Tauri Enigma changes.
   shown at 1024 pixels at most, kept decoded until lock. Not driven in the
   window: the file dialog itself.
 
+## Relay: a status view for its owner (the owner, 2026-12-21: "Add a status view in Enigma for my own Relay")
+
+- **Who may ask.** The Relay code is public (it is on the Relay's page), so
+  it cannot be the key. `relay owner` prints a second code with a 32-byte
+  token. The token is derived from the master key and a number in the config
+  (`owner_code`), so the Relay stores nothing new, and raising the number
+  cancels a leaked code.
+- **What it says.** Totals only (mailboxes, messages, bytes, the oldest
+  message's age, records, pairing replies, database size, free disk, disk
+  encryption, version, uptime). Nothing per mailbox: a stolen code must not
+  turn the Relay into a view of who talks to whom.
+- **Read-only.** No restart, no settings from Enigma: a request that changes
+  the server would make the token worth far more than a look.
+- **Hidden.** A wrong or missing token gets 404, as for a path that does not
+  exist; all tries share one rate-limit counter.
+- **In Enigma** the key is kept in the vault under `pharos/relay-owner`, not
+  in the engine's state: the state's format did not have to change again.
+  It is used only with the Relay it came for and dropped when the Relay
+  changes.
+- **Checked:** Relay's API test, an engine test against a real Relay on
+  loopback, the window's component tests, and the real `relay` binary by
+  hand (owner code printed, status read with it, 404 without it and after
+  `owner_code` was raised). **Not checked:** in a real Tauri window, and
+  over Tor.
+- **Not in the Slint trial yet** (it has no Relay screen): Stage 9.

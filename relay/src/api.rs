@@ -11,8 +11,14 @@
 //! | GET  | /v1/record/{id} | – | the record (the id is the secret) |
 //! | PUT  | /v1/pairing/{token} | – | leave a pairing reply (once) |
 //! | GET  | /v1/pairing/{token} | – | take it (once) |
+//! | GET  | /v1/owner/status | owner token | how full it is, for its owner's Enigma |
 //!
 //! The token goes in `Authorization: Bearer <hex>`.
+//!
+//! The owner's token comes from `relay owner`, on the machine itself. The
+//! status is read-only and holds totals only (no mailbox ids, nothing about
+//! who writes to whom). Without the token the path answers like one that does
+//! not exist.
 
 use crate::store::{Refusal, Store};
 use axum::body::Bytes;
@@ -35,6 +41,17 @@ pub struct AppState {
     pub store: Store,
     pub limiter: Limiter,
     pub clock: fn() -> u64,
+    /// `None`: no owner status (`owner_code: 0`, and in tests of the rest).
+    pub owner: Option<Owner>,
+}
+
+/// What the owner's status needs beyond the store.
+pub struct Owner {
+    pub token: [u8; 32],
+    pub name: String,
+    pub started: u64,
+    pub data_dir: std::path::PathBuf,
+    pub disk_encrypted: bool,
 }
 
 pub fn now_secs() -> u64 {
@@ -78,6 +95,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/mailbox/{id}/ack", post(ack))
         .route("/v1/record/{id}", get(get_record).put(put_record))
         .route("/v1/pairing/{token}", get(take_pairing).put(put_pairing))
+        .route("/v1/owner/status", get(owner_status))
         .layer(DefaultBodyLimit::max(body_max))
         .with_state(state)
 }
@@ -216,6 +234,70 @@ async fn take_pairing(State(st): St, Path(token): Path<String>) -> Response {
     blob.into_response()
 }
 
+/// Free bytes on the disk holding `dir`, for whoever runs Relay.
+fn disk_free(dir: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `path` is a NUL-terminated string and `s` is room for one statvfs.
+        if unsafe { libc::statvfs(path.as_ptr(), s.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: statvfs returned 0, so it filled `s`.
+        let s = unsafe { s.assume_init() };
+        Some(s.f_bavail as u64 * s.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+fn file_bytes(p: &std::path::Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+async fn owner_status(State(st): St, h: HeaderMap) -> Response {
+    let hidden = || err(StatusCode::NOT_FOUND, "not found");
+    let now = (st.clock)();
+    // One counter for everyone who tries: guessing is slowed whoever guesses.
+    if !st.limiter.allow(b"owner status", now) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "slow down");
+    }
+    let Some(owner) = &st.owner else { return hidden() };
+    let Ok(given) = bearer(&h) else { return hidden() };
+    // Hashes compare in constant time (blake3::Hash).
+    if blake3::hash(&given) != blake3::hash(&owner.token) {
+        return hidden();
+    }
+    let t = match st.store.totals(now) {
+        Ok(t) => t,
+        Err(e) => return internal(e),
+    };
+    let l = st.store.limits();
+    let db = owner.data_dir.join("relay.sqlite");
+    Json(json!({
+        "name": owner.name,
+        "version": env!("CARGO_PKG_VERSION"),
+        "up_secs": now.saturating_sub(owner.started),
+        "mailboxes": t.mailboxes,
+        "messages": t.messages,
+        "message_bytes": t.message_bytes,
+        "oldest_message_secs": t.oldest_message_secs,
+        "records": t.records,
+        "pairings": t.pairings,
+        "max_mailboxes": l.max_mailboxes,
+        "message_ttl_days": l.message_ttl_days,
+        "database_bytes": file_bytes(&db) + file_bytes(&db.with_extension("sqlite-wal")),
+        "disk_free_bytes": disk_free(&owner.data_dir),
+        "disk_encrypted": owner.disk_encrypted,
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,7 +310,47 @@ mod tests {
 
     fn app(limits: Limits) -> Router {
         let store = Store::in_memory(MasterKey::from_bytes(&[3; 32]), limits.clone()).unwrap();
-        router(Arc::new(AppState { store, limiter: Limiter::new(limits.requests_per_minute), clock: || 1000 }))
+        router(Arc::new(AppState { store, limiter: Limiter::new(limits.requests_per_minute), clock: || 1000, owner: None }))
+    }
+
+    #[tokio::test]
+    async fn the_status_is_for_the_owner_only_and_holds_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits { requests_per_minute: 5, ..Limits::default() };
+        let make = |owner: Option<Owner>| {
+            let store = Store::in_memory(MasterKey::from_bytes(&[1; 32]), limits.clone()).unwrap();
+            router(Arc::new(AppState { store, limiter: Limiter::new(limits.requests_per_minute), clock: || 5000, owner }))
+        };
+        let owner = || Owner { token: [0xab; 32], name: "Pi".into(), started: 2000, data_dir: dir.path().into(), disk_encrypted: false };
+        let app = make(Some(owner()));
+        let good = "ab".repeat(32);
+
+        // Without the token, or with another, it is a path that does not exist.
+        let missing = call(&app, "GET", "/v1/no/such/path", None, b"").await.0;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "GET", "/v1/owner/status", None, b"").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "GET", "/v1/owner/status", Some(&"cd".repeat(32)), b"").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "GET", "/v1/owner/status", Some("zz"), b"").await.0, StatusCode::NOT_FOUND);
+
+        // Two messages wait in one mailbox.
+        assert_eq!(call(&app, "PUT", "/v1/mailbox/aa", Some("bb"), b"hello").await.0, StatusCode::CREATED);
+        assert_eq!(call(&app, "PUT", "/v1/mailbox/aa", Some("bb"), b"again").await.0, StatusCode::CREATED);
+        let (s, b) = call(&app, "GET", "/v1/owner/status", Some(&good), b"").await;
+        assert_eq!(s, StatusCode::OK);
+        let j = json(&b);
+        assert_eq!((j["name"].as_str(), j["up_secs"].as_u64(), j["mailboxes"].as_u64(), j["messages"].as_u64()), (Some("Pi"), Some(3000), Some(1), Some(2)));
+        assert_eq!((j["oldest_message_secs"].as_u64(), j["disk_encrypted"].as_bool()), (Some(0), Some(false)));
+        assert!(j["message_bytes"].as_u64().unwrap() >= 10 && j["disk_free_bytes"].as_u64().unwrap() > 0);
+        // Totals only: no id, no token, no message.
+        let text = String::from_utf8(b).unwrap();
+        assert!(!text.contains("aa") && !text.contains("bb") && !text.contains("hello"), "{text}");
+
+        // Guesses are counted together, and the owner's own tries with them.
+        assert_eq!(call(&app, "GET", "/v1/owner/status", Some(&good), b"").await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/v1/owner/status", Some(&good), b"").await.0, StatusCode::TOO_MANY_REQUESTS);
+
+        // Turned off (`owner_code: 0`): the right token finds nothing either.
+        assert_eq!(call(&make(None), "GET", "/v1/owner/status", Some(&good), b"").await.0, StatusCode::NOT_FOUND);
     }
 
     async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: &[u8]) -> (StatusCode, Vec<u8>) {

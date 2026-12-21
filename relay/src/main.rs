@@ -7,6 +7,7 @@
 //!   relay status [-c config.yaml]           row counts and the onion address
 //!   relay backup [-c config.yaml] OUT       a consistent copy of the database
 //!   relay code   [-c config.yaml] [--png F] its code for Enigma, as text and a QR (and a PNG)
+//!   relay owner  [-c config.yaml] [--png F] the owner's code: your Enigma shows this Relay's status with it
 
 use relay::{api, config, diskcrypt, masterkey, page, store};
 
@@ -75,6 +76,7 @@ fn run() -> Result<()> {
         }
         "status" => status(&load()?),
         "code" => code(&load()?, a.png.as_deref()),
+        "owner" => owner(&load()?, a.png.as_deref()),
         "backup" => {
             let out = a.rest.first().context("backup needs an output path")?;
             open_store(&load()?)?.backup(Path::new(out))?;
@@ -82,7 +84,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         _ => {
-            let usage: Vec<&str> = include_str!("main.rs").lines().skip(2).take(7).map(|l| l.trim_start_matches("//!   ")).collect();
+            let usage: Vec<&str> = include_str!("main.rs").lines().skip(2).take(8).map(|l| l.trim_start_matches("//!   ")).collect();
             println!("Relay {}: the optional Pharos helper, reached only over Tor.\n\nusage:\n  {}", env!("CARGO_PKG_VERSION"), usage.join("\n  "));
             Ok(())
         }
@@ -161,6 +163,30 @@ fn code(cfg: &Config, png: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// The owner's code: a secret, for the owner's Enigma only.
+fn owner(cfg: &Config, png: Option<&Path>) -> Result<()> {
+    if cfg.owner_code == 0 {
+        bail!("the owner's status is turned off (owner_code: 0 in the config)");
+    }
+    let onion = served_onion(cfg).context("no address yet: run `relay serve` once; Tor makes the address then")?;
+    let token = MasterKey::load(&cfg.master_key)?.owner_token(cfg.owner_code);
+    let text = pharos_id::OwnerCode::new(&onion, &cfg.name, token)?.to_text();
+    println!("{text}\n");
+    print!("{}", pharos_qr::terminal(&text)?);
+    println!("\n{} — the owner's code. Keep it to yourself: whoever has it can read how full this Relay is.", cfg.name);
+    println!("In Enigma: Friends → You and your Relay, scan or paste it. To cancel it, raise owner_code in the config and restart.");
+    if let Some(f) = png {
+        std::fs::write(f, pharos_qr::png(&text)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600))?;
+        }
+        println!("QR image written to {} (delete it once scanned)", f.display());
+    }
+    Ok(())
+}
+
 /// Add the page (3.8) for `onion`, unless the config turns it off.
 fn with_page(app: axum::Router, cfg: &Config, onion: Option<&str>) -> Result<axum::Router> {
     match (cfg.page, onion) {
@@ -186,7 +212,17 @@ async fn serve(cfg: Config, tcp: Option<String>) -> Result<()> {
     }
     create_private_dir(&cfg.data_dir)?;
     let store = open_store(&cfg)?;
-    let state = Arc::new(AppState { limiter: Limiter::new(cfg.limits.requests_per_minute), store, clock: api::now_secs });
+    let owner = match cfg.owner_code {
+        0 => None,
+        n => Some(api::Owner {
+            token: MasterKey::load(&cfg.master_key)?.owner_token(n),
+            name: cfg.name.clone(),
+            started: api::now_secs(),
+            data_dir: cfg.data_dir.clone(),
+            disk_encrypted: disk.is_encrypted(),
+        }),
+    };
+    let state = Arc::new(AppState { limiter: Limiter::new(cfg.limits.requests_per_minute), store, clock: api::now_secs, owner });
     let app = api::router(state.clone());
     let slots = Arc::new(Semaphore::new(cfg.limits.max_concurrent));
 

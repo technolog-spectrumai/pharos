@@ -40,7 +40,14 @@ async fn relay_with_page(net: &MemNet, onion: &str, page: Option<&str>) {
     use relay::{api, config::Limits, masterkey::MasterKey, page::Page, store::Store};
     let limits = Limits::default();
     let store = Store::in_memory(MasterKey::from_bytes(&[5; 32]), limits.clone()).unwrap();
-    let mut app = api::router(Arc::new(api::AppState { store, limiter: api::Limiter::new(1000), clock: pharos_node::system_secs }));
+    let owner = api::Owner {
+        token: MasterKey::from_bytes(&[5; 32]).owner_token(1),
+        name: page.unwrap_or("Relay").to_string(),
+        started: pharos_node::system_secs(),
+        data_dir: std::env::temp_dir(),
+        disk_encrypted: false,
+    };
+    let mut app = api::router(Arc::new(api::AppState { store, limiter: api::Limiter::new(1000), clock: pharos_node::system_secs, owner: Some(owner) }));
     if let Some(name) = page {
         app = app.merge(relay::page::router(Arc::new(Page::build(onion, name).unwrap())));
     }
@@ -377,7 +384,7 @@ async fn the_code_on_a_relay_page_connects_enigma_to_it() {
 
     // Bob scans it; Enigma reads it and connects.
     let target = pharos_node::parse_relay(&code).unwrap().unwrap();
-    assert_eq!(target, pharos_node::RelayTarget { onion: onion.clone(), name: Some("Bob's Pi".into()) });
+    assert_eq!(target, pharos_node::RelayTarget { onion: onion.clone(), name: Some("Bob's Pi".into()), owner: None });
     let (alice, bob) = (node(&net, &t, "Alice"), node(&net, &t, "Bob"));
     bob.set_relay(Some(target.onion)).await.unwrap();
     assert_eq!(bob.relay().as_deref(), Some(onion.as_str()));
@@ -389,6 +396,44 @@ async fn the_code_on_a_relay_page_connects_enigma_to_it() {
     alice.send(&bob.fingerprint(), "via your Pi").await.unwrap();
     assert_eq!(status_of(&alice, &bob.fingerprint(), "via your Pi"), Status::OnRelay);
     assert_eq!(bob.fetch_mailboxes().await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owners_code_shows_how_full_the_relay_is() {
+    let net = MemNet::default();
+    let t = T::new();
+    let onion = pharos_rendezvous::onion_address(&[3u8; 32]);
+    relay_with_page(&net, &onion, Some("Bob's Pi")).await;
+    // What `relay owner` prints on the Pi.
+    let token = relay::masterkey::MasterKey::from_bytes(&[5; 32]).owner_token(1);
+    let code = pharos_id::OwnerCode::new(&onion, "Bob's Pi", token).unwrap().to_text();
+
+    // Bob scans it: it is his Relay, and the key to its status.
+    let (alice, bob) = (node(&net, &t, "Alice"), node(&net, &t, "Bob"));
+    let target = pharos_node::parse_relay(&code).unwrap().unwrap();
+    let key = target.owner.clone().unwrap();
+    assert!(bob.relay_status(&key).await.is_err(), "not before it is his Relay");
+    bob.set_relay(Some(target.onion)).await.unwrap();
+    let empty = bob.relay_status(&key).await.unwrap();
+    assert_eq!((empty.name.as_str(), empty.messages, empty.oldest_message_secs), ("Bob's Pi", 0, None));
+
+    // A message waits for him there: the totals say so, and no more.
+    let s = alice.scan_card(&bob.my_card().unwrap()).await.unwrap();
+    assert!(s.reply.is_none());
+    bob.poll_pairings().await.unwrap();
+    alice.send(&bob.fingerprint(), "while you were away").await.unwrap();
+    let full = bob.relay_status(&key).await.unwrap();
+    assert_eq!((full.mailboxes, full.messages), (1, 1));
+    assert!(full.message_bytes >= 512 && full.oldest_message_secs.is_some() && full.disk_free_bytes.is_some());
+
+    // The public code, a cancelled code (owner_code raised) and a friend's guess open nothing.
+    let old = pharos_node::OwnerKey { onion: onion.clone(), token: relay::masterkey::MasterKey::from_bytes(&[5; 32]).owner_token(2) };
+    assert!(bob.relay_status(&old).await.unwrap_err().to_string().contains("does not accept"));
+    let (code_404, _) = pharos_node::relay::call(&net, &onion, hyper::Method::GET, "/v1/owner/status", None, vec![]).await.unwrap();
+    assert_eq!(code_404, 404);
+    // A key for another Relay is never sent to this one.
+    let other = pharos_node::OwnerKey { onion: pharos_rendezvous::onion_address(&[4u8; 32]), token };
+    assert!(bob.relay_status(&other).await.unwrap_err().to_string().contains("another Relay"));
 }
 
 /// A PNG of `n` bytes (a real header, then filler): what the window sends.

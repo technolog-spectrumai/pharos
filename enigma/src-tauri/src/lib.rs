@@ -1123,6 +1123,7 @@ pub fn run() {
             pharos::pharos_me,
             pharos::pharos_set_name,
             pharos::pharos_set_relay,
+            pharos::pharos_relay_status,
             pharos::pharos_card,
             pharos::pharos_scan,
             pharos::pharos_accept,

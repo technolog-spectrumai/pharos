@@ -9,6 +9,25 @@ export interface Me {
   fingerprint: string;
   id: string;
   relay: string | null;
+  /** This Enigma holds the owner's code of its Relay: its status can be shown. */
+  relay_owner?: boolean;
+}
+/** How full your own Relay is: totals only (pharos_node::relay::Status). */
+export interface RelayStatus {
+  name: string;
+  version: string;
+  up_secs: number;
+  mailboxes: number;
+  messages: number;
+  message_bytes: number;
+  oldest_message_secs: number | null;
+  records: number;
+  pairings: number;
+  max_mailboxes: number;
+  message_ttl_days: number;
+  database_bytes: number;
+  disk_free_bytes: number | null;
+  disk_encrypted: boolean;
 }
 export interface Friend {
   id: string;
@@ -46,6 +65,29 @@ export const me = () => invoke<Me>("pharos_me");
 export const setName = (name: string) => invoke<Me>("pharos_set_name", { name });
 /** `text`: a Relay code (`pharos-relay:…`, from its page) or its .onion address; empty for none. */
 export const setRelay = (text: string | null) => invoke<Me>("pharos_set_relay", { text });
+/** Asked of the Relay over Tor, with its owner's code: it can take a while. */
+export const relayStatus = () => invoke<RelayStatus>("pharos_relay_status");
+
+/** 1536 → "1.5 KB". Powers of 1024, one decimal below 10. */
+export function bytesText(n: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${i > 0 && v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+/** Seconds as its two largest parts: [3, "d", 4, "h"], [5, "h", 12, "min"], [0, "min"]. */
+export function spanParts(secs: number): (number | "d" | "h" | "min")[] {
+  const min = Math.floor(secs / 60);
+  const [d, h, m] = [Math.floor(min / 1440), Math.floor((min % 1440) / 60), min % 60];
+  if (d > 0) return [d, "d", h, "h"];
+  if (h > 0) return [h, "h", m, "min"];
+  return [m, "min"];
+}
 export const card = () => invoke<Card>("pharos_card");
 export const scan = (text: string) => invoke<Scan>("pharos_scan", { text });
 export const accept = (text: string) => invoke<string>("pharos_accept", { text });
@@ -77,14 +119,14 @@ export async function onEvents(h: {
   return () => u.forEach((f) => f());
 }
 
-/** "pharos-pair:…" (the QR), "pharos-card:…", "pharos-reply:…" or
- *  "pharos-relay:…": what a scanned or pasted text is. Any case: a QR reader
- *  may upper-case it all. */
+/** "pharos-pair:…" (the QR), "pharos-card:…", "pharos-reply:…",
+ *  "pharos-relay:…" or "pharos-owner:…" (a Relay too: its owner's code): what
+ *  a scanned or pasted text is. Any case: a QR reader may upper-case it all. */
 export function kindOf(text: string): "pair" | "card" | "reply" | "relay" | null {
   const t = text.trim().toLowerCase();
   if (t.startsWith("pharos-pair:")) return "pair";
   if (t.startsWith("pharos-card:")) return "card";
   if (t.startsWith("pharos-reply:")) return "reply";
-  if (t.startsWith("pharos-relay:")) return "relay";
+  if (t.startsWith("pharos-relay:") || t.startsWith("pharos-owner:")) return "relay";
   return null;
 }

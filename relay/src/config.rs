@@ -14,6 +14,10 @@ pub struct Config {
     pub name: String,
     /// Serve the page with the code for Enigma at `/` on the onion (3.8).
     pub page: bool,
+    /// The owner's code (`relay owner`) lets the owner's Enigma read this
+    /// Relay's status. 0 turns that off; a higher number cancels the codes
+    /// given out before.
+    pub owner_code: u32,
     pub limits: Limits,
 }
 
@@ -65,6 +69,7 @@ impl Default for Config {
             master_key: PathBuf::from("/etc/relay/master.key"),
             name: "Relay".into(),
             page: true,
+            owner_code: 1,
             limits: Limits::default(),
         }
     }

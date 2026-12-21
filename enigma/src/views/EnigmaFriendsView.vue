@@ -216,11 +216,35 @@ const nameDraft = ref("");
 const relayDraft = ref("");
 const settingsError = ref("");
 const savingSettings = ref(false);
+// Your own Relay's status: only with its owner's code (`relay owner`).
+const relayStatus = ref<api.RelayStatus | null>(null);
+const relayStatusError = ref("");
+const loadingStatus = ref(false);
+async function loadRelayStatus() {
+  if (!me.value?.relay_owner || loadingStatus.value) return;
+  relayStatusError.value = "";
+  loadingStatus.value = true;
+  try {
+    relayStatus.value = await api.relayStatus();
+  } catch (e) {
+    relayStatus.value = null;
+    relayStatusError.value = String(e);
+  } finally {
+    loadingStatus.value = false;
+  }
+}
+/** "3 d 4 h", in the window's language. */
+function span(secs: number): string {
+  return api.spanParts(secs).map((p) => (typeof p === "number" ? String(p) : t(`friends.unit.${p}`))).join(" ");
+}
 function openSettings() {
   nameDraft.value = me.value?.name ?? "";
   relayDraft.value = me.value?.relay ?? "";
   settingsError.value = "";
+  relayStatus.value = null;
+  relayStatusError.value = "";
   settings.value = true;
+  void loadRelayStatus();
 }
 async function saveSettings() {
   settingsError.value = "";
@@ -430,6 +454,34 @@ async function removeCurrent() {
           </div>
         </label>
         <p class="text-xs opacity-60">{{ $t('friends.relayHelp') }}</p>
+        <section v-if="me?.relay" class="space-y-1 rounded-xl border border-black/10 p-3 text-xs dark:border-white/10" data-testid="relay-status">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold">{{ $t('friends.relayStatus.title') }}</h3>
+            <OyaButton v-if="me.relay_owner" type="button" data-testid="relay-status-refresh" :disabled="loadingStatus" @click="loadRelayStatus">{{ $t('friends.relayStatus.refresh') }}</OyaButton>
+          </div>
+          <p v-if="!me.relay_owner" class="opacity-60" data-testid="relay-status-hint">{{ $t('friends.relayStatus.needOwner') }}</p>
+          <p v-else-if="loadingStatus" role="status">{{ $t('friends.relayStatus.asking') }}</p>
+          <p v-else-if="relayStatusError" class="text-error-light dark:text-error-dark" role="alert" data-testid="relay-status-error">{{ relayStatusError }}</p>
+          <dl v-else-if="relayStatus" class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1" data-testid="relay-status-rows">
+            <dt class="opacity-60">{{ $t('friends.relayStatus.running') }}</dt>
+            <dd>{{ $t('friends.relayStatus.runningValue', { name: relayStatus.name, version: relayStatus.version, up: span(relayStatus.up_secs) }) }}</dd>
+            <dt class="opacity-60">{{ $t('friends.relayStatus.waiting') }}</dt>
+            <dd>
+              {{ $t('friends.relayStatus.waitingValue', { n: relayStatus.messages, size: api.bytesText(relayStatus.message_bytes) }) }}
+              <template v-if="relayStatus.oldest_message_secs !== null">{{ $t('friends.relayStatus.oldest', { age: span(relayStatus.oldest_message_secs), days: relayStatus.message_ttl_days }) }}</template>
+            </dd>
+            <dt class="opacity-60">{{ $t('friends.relayStatus.mailboxes') }}</dt>
+            <dd>{{ $t('friends.relayStatus.mailboxesValue', { n: relayStatus.mailboxes, max: relayStatus.max_mailboxes }) }}</dd>
+            <dt class="opacity-60">{{ $t('friends.relayStatus.other') }}</dt>
+            <dd>{{ $t('friends.relayStatus.otherValue', { records: relayStatus.records, pairings: relayStatus.pairings }) }}</dd>
+            <dt class="opacity-60">{{ $t('friends.relayStatus.disk') }}</dt>
+            <dd>
+              {{ $t('friends.relayStatus.diskValue', { db: api.bytesText(relayStatus.database_bytes), free: relayStatus.disk_free_bytes === null ? '?' : api.bytesText(relayStatus.disk_free_bytes) }) }}
+              <span v-if="!relayStatus.disk_encrypted" class="text-error-light dark:text-error-dark" data-testid="relay-status-unencrypted">{{ $t('friends.relayStatus.notEncrypted') }}</span>
+              <span v-else>{{ $t('friends.relayStatus.encrypted') }}</span>
+            </dd>
+          </dl>
+        </section>
         <p v-if="savingSettings" class="text-xs" role="status">{{ $t('friends.connectingRelay') }}</p>
         <p v-if="settingsError" class="text-xs text-error-light dark:text-error-dark" role="alert" data-testid="settings-error">{{ settingsError }}</p>
         <div class="flex justify-end gap-2">

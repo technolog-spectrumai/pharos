@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 pub struct MasterKey {
     seal: Zeroizing<[u8; 32]>,
     hash: Zeroizing<[u8; 32]>,
+    owner: Zeroizing<[u8; 32]>,
 }
 
 impl std::fmt::Debug for MasterKey {
@@ -30,6 +31,7 @@ impl MasterKey {
             // the keys existing data is sealed with, so they never change.
             seal: Zeroizing::new(blake3::derive_key("proteus 2026 at-rest seal v1", master)),
             hash: Zeroizing::new(blake3::derive_key("proteus 2026 id and token hash v1", master)),
+            owner: Zeroizing::new(blake3::derive_key("pharos relay owner token v1", master)),
         }
     }
 
@@ -86,6 +88,13 @@ impl MasterKey {
 
     pub fn open(&self, label: &str, sealed: &[u8]) -> Result<Vec<u8>> {
         open_labelled(&self.seal, label.as_bytes(), sealed).map_err(|_| anyhow!("a stored value under {label} did not open"))
+    }
+
+    /// The owner's token (see `relay owner`): made from the master key and
+    /// the config's `owner_code` number, so nothing more is stored, and
+    /// raising the number cancels every owner code given out before.
+    pub fn owner_token(&self, number: u32) -> [u8; 32] {
+        *blake3::keyed_hash(&self.owner, &number.to_le_bytes()).as_bytes()
     }
 
     /// The keyed hash a client id or token is stored under.

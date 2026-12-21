@@ -32,6 +32,14 @@ struct Peer {
     /// Offline: no background rounds, no listeners (a closed laptop).
     offline: Arc<std::sync::atomic::AtomicBool>,
     events: Arc<Mutex<Vec<Value>>>,
+    /// The owner's key to the Relay's status, as the app keeps it in its vault.
+    owner: Mutex<Option<pharos_node::OwnerKey>>,
+}
+
+impl Peer {
+    fn owner(&self) -> Option<pharos_node::OwnerKey> {
+        self.owner.lock().unwrap().clone().filter(|k| Some(&k.onion) == self.node.relay().as_ref())
+    }
 }
 
 type Peers = Arc<HashMap<String, Peer>>;
@@ -40,8 +48,9 @@ fn msg(m: &Message) -> Value {
     json!({ "id": hex(&m.id), "friend": hex(&m.friend), "text": m.text, "sent_ms": m.sent_ms, "status": m.status, "image": m.image })
 }
 
-fn me(n: &Node<MemNet>) -> Value {
-    json!({ "name": n.name(), "fingerprint": n.fingerprint_words(), "id": hex(&n.fingerprint()), "relay": n.relay() })
+fn me(p: &Peer) -> Value {
+    let n = &p.node;
+    json!({ "name": n.name(), "fingerprint": n.fingerprint_words(), "id": hex(&n.fingerprint()), "relay": n.relay(), "relay_owner": p.owner().is_some() })
 }
 
 async fn call(State(p): State<Peers>, Path((who, cmd)): Path<(String, String)>, Json(a): Json<Value>) -> Json<Value> {
@@ -50,15 +59,23 @@ async fn call(State(p): State<Peers>, Path((who, cmd)): Path<(String, String)>, 
     let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let r: anyhow::Result<Value> = async {
         Ok(match cmd.as_str() {
-            "pharos_start" | "pharos_me" => me(n),
+            "pharos_start" | "pharos_me" => me(peer),
             "pharos_set_name" => {
                 n.set_name(&s("name"))?;
-                me(n)
+                me(peer)
             }
             "pharos_set_relay" => {
                 let target = pharos_node::parse_relay(a.get("text").and_then(|v| v.as_str()).unwrap_or(""))?;
+                let owner = target.as_ref().and_then(|t| t.owner.clone());
                 n.set_relay(target.map(|t| t.onion)).await?;
-                me(n)
+                if owner.is_some() || peer.owner().is_none() {
+                    *peer.owner.lock().unwrap() = owner;
+                }
+                me(peer)
+            }
+            "pharos_relay_status" => {
+                let key = peer.owner().ok_or_else(|| anyhow::anyhow!("this Enigma does not hold the owner's code of its Relay"))?;
+                serde_json::to_value(n.relay_status(&key).await?)?
             }
             "pharos_card" => json!({ "code": n.my_pair_code().await?, "text": n.my_card()? }),
             "pharos_scan" => {
@@ -142,7 +159,11 @@ async fn main() -> anyhow::Result<()> {
     {
         use relay::{api, config::Limits, masterkey::MasterKey, page::Page, store::Store};
         let store = Store::in_memory(MasterKey::from_bytes(&[5; 32]), Limits::default())?;
-        let app = api::router(Arc::new(api::AppState { store, limiter: api::Limiter::new(1000), clock: pharos_node::system_secs }))
+        // What `relay owner` would print on Bob's Pi.
+        let token = MasterKey::from_bytes(&[5; 32]).owner_token(1);
+        eprintln!("the demo Relay's owner code: {}", pharos_id::OwnerCode::new(&relay_onion(), "Bob's Pi", token)?.to_text());
+        let owner = api::Owner { token, name: "Bob's Pi".into(), started: pharos_node::system_secs(), data_dir: std::env::temp_dir(), disk_encrypted: false };
+        let app = api::router(Arc::new(api::AppState { store, limiter: api::Limiter::new(1000), clock: pharos_node::system_secs, owner: Some(owner) }))
             .merge(relay::page::router(Arc::new(Page::build(&relay_onion(), "Bob's Pi")?)));
         let l = tokio::net::TcpListener::bind(RELAY_HTTP).await?;
         net.route_tcp(&relay_onion(), l.local_addr()?);
@@ -179,7 +200,7 @@ async fn main() -> anyhow::Result<()> {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
         });
-        peers.insert(who.to_string(), Peer { node, offline, events });
+        peers.insert(who.to_string(), Peer { node, offline, events, owner: Mutex::new(None) });
     }
     let _ = Status::Queued;
     let app = Router::new()

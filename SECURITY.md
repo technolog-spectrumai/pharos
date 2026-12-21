@@ -59,6 +59,24 @@ elsewhere. A code passed on as a picture can be swapped for another Relay'
 code; whoever hands it to you should be someone you trust, and the address
 inside it is checked (a typo fails its checksum), not authenticated.
 
+## A Relay's owner code and status
+
+`relay owner` prints a code that lets one Enigma ask its Relay how full it
+is. It is a secret, unlike the code on the page. What it opens is read-only
+and holds totals only — how many mailboxes, messages and bytes wait, how old
+the oldest is, disk space, whether the disk is encrypted — never an id or
+anything per mailbox, so whoever steals the code learns how busy the Relay
+is, not who uses it, and cannot change or stop it. The token travels only
+inside the onion connection to that Relay; Enigma never sends it to another
+Relay, and drops it when you change Relay. Without the right token the path
+answers like one that does not exist, and guesses share one rate limit. A
+stolen code is cancelled by raising `owner_code` in the config and
+restarting; `owner_code: 0` removes the status altogether. The token is
+derived from the Relay's master key, so whoever has that key has it too
+(they already have everything). On your device the code sits in the vault;
+`relay owner --png` writes its picture readable by you alone — delete it
+once scanned.
+
 ## Pairing (D1)
 
 A card is signed by the device key, expires after 7 days, and carries a

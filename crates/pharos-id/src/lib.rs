@@ -27,6 +27,7 @@ pub const CARD_PREFIX: &str = "pharos-card:";
 pub const REPLY_PREFIX: &str = "pharos-reply:";
 pub const RELAY_PREFIX: &str = "pharos-relay:";
 pub const PAIR_PREFIX: &str = "pharos-pair:";
+pub const OWNER_PREFIX: &str = "pharos-owner:";
 /// The version of a Relay code.
 const VERSION: u8 = 1;
 /// The version of cards, replies and pairing codes. 2 since the post-quantum
@@ -336,11 +337,72 @@ impl RelayCode {
     }
 }
 
+/// A Relay with the right to read its status: what `relay owner` prints on
+/// the machine it runs on, for its owner's Enigma only. Unlike a [`RelayCode`]
+/// this is a secret; whoever holds it can ask the Relay how full it is.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerCode {
+    pub v: u8,
+    pub onion: [u8; 32],
+    pub name: String,
+    /// Sent to the Relay with each status request.
+    pub token: [u8; 32],
+}
+
+impl std::fmt::Debug for OwnerCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OwnerCode({}, token …)", self.name)
+    }
+}
+
+impl OwnerCode {
+    pub fn new(onion_address: &str, name: &str, token: [u8; 32]) -> Result<Self> {
+        let r = RelayCode::new(onion_address, name)?;
+        Ok(OwnerCode { v: VERSION, onion: r.onion, name: r.name, token })
+    }
+
+    pub fn onion_address(&self) -> String {
+        pharos_rendezvous::onion_address(&self.onion)
+    }
+
+    pub fn to_text(&self) -> String {
+        to_text(OWNER_PREFIX, &postcard::to_stdvec(self).unwrap())
+    }
+
+    pub fn from_text(text: &str) -> Result<Self> {
+        let bytes = from_text(OWNER_PREFIX, text)?;
+        let c: OwnerCode = postcard::from_bytes(&bytes).map_err(|e| IdError::Malformed(e.to_string()))?;
+        if c.v != VERSION {
+            return Err(IdError::Version(c.v));
+        }
+        check_name(&c.name)?;
+        Ok(c)
+    }
+}
+
+pub fn is_owner_code(text: &str) -> bool {
+    let t = text.trim_start();
+    t.get(..OWNER_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(OWNER_PREFIX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const NOW: u64 = 1_790_000_000;
+
+    #[test]
+    fn an_owner_code_round_trips_and_is_not_a_relay_code() {
+        let onion = RelayCode { v: VERSION, onion: [9; 32], name: "x".into() }.onion_address();
+        let c = OwnerCode::new(&onion, " Pi ", [7; 32]).unwrap();
+        let t = c.to_text();
+        assert!(t.starts_with(OWNER_PREFIX) && is_owner_code(&t) && t.len() < 200, "{}", t.len());
+        let back = OwnerCode::from_text(&t.to_lowercase()).unwrap();
+        assert_eq!((back.onion_address(), back.name.as_str(), back.token), (onion, "Pi", [7; 32]));
+        assert!(RelayCode::from_text(&t).is_err());
+        assert!(OwnerCode::from_text(&RelayCode::new(&back.onion_address(), "Pi").unwrap().to_text()).is_err());
+        assert!(!format!("{c:?}").contains("7, 7"), "the token stays out of debug output");
+    }
 
     fn card(k: &DeviceKey, name: &str) -> ContactCard {
         ContactCard::new(k, name, vec![1, 2, 3], Some("x.onion".into()), [5; 16], NOW).unwrap()

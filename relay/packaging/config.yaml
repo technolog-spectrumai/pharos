@@ -6,6 +6,10 @@ master_key: /etc/relay/master.key
 # Browser) shows the code Enigma connects with; `relay code` prints it too.
 name: Relay
 page: true
+# `relay owner` prints a code for YOUR Enigma only: with it Enigma can show how
+# full this Relay is. 0 turns that off; raise the number to cancel the codes
+# given out so far (then run `relay owner` again).
+owner_code: 1
 limits:
   max_message_bytes: 262144      # a sealed image (Enigma sends pictures up to 192 KiB)
   max_messages_per_mailbox: 500

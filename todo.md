@@ -29,6 +29,8 @@ Approved and built through Stage 6 (2026-11-05). Decisions (work.md): **D1** pai
 - [x] 3.8 Its page: `http://<onion>/` in Tor Browser shows its code (`pharos-relay:…`) as a QR image and as text, to download; `relay code` prints it on the Pi; Enigma connects with it (scan or paste)
 - [x] 3.6 Raspberry Pi: aarch64 build, systemd unit, memory and SD-card budget, install guide
 
+- [x] 3.9 The owner's code (`relay owner`) and a read-only status, totals only, for the owner's Enigma (2026-12-21); shown in Enigma under You and your Relay
+
 ## Stage 4 — Enigma, the client
 - [x] 4.1 The cut-down window: friends, conversation, compose a short message, settings
 - [x] 4.2 Pairing (D1): exchange contact cards by QR or text, verify the fingerprint, set up the friendship's secret and Relay address

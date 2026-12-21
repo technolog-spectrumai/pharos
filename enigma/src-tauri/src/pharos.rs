@@ -15,6 +15,9 @@ use tokio::sync::Mutex;
 
 const NS: &str = "pharos";
 const KEY: &str = "state";
+/// The owner's key to our Relay's status (`pharos_node::OwnerKey`), when the
+/// Relay was given by its owner's code.
+const OWNER: &str = "relay-owner";
 /// Background round: listeners, pairings, mailbox, outbox.
 const TICK: Duration = Duration::from_secs(60);
 
@@ -51,6 +54,8 @@ pub struct Me {
     fingerprint: String,
     id: String,
     relay: Option<String>,
+    /// We hold the owner's code of this Relay: its status can be shown.
+    relay_owner: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -95,8 +100,15 @@ impl pharos_node::Blobs for VaultBlobs {
     }
 }
 
-fn me_of(n: &Node<TorNet>) -> Me {
+/// The stored owner's key, if it is for the Relay in use.
+fn owner_key(app: &AppHandle, n: &Node<TorNet>) -> Option<pharos_node::OwnerKey> {
+    let key = pharos_node::OwnerKey::from_bytes(&crate::vault::get(app, NS, OWNER).ok()??)?;
+    (Some(&key.onion) == n.relay().as_ref()).then_some(key)
+}
+
+fn me_of(app: &AppHandle, n: &Node<TorNet>) -> Me {
     Me {
+        relay_owner: owner_key(app, n).is_some(),
         name: n.name(),
         fingerprint: n.fingerprint_words(),
         id: pharos_node::hex(&n.fingerprint()),
@@ -110,7 +122,7 @@ pub async fn pharos_start(app: AppHandle, name: Option<String>) -> Result<Me, St
     let st = app.state::<PharosState>();
     let mut g = st.0.lock().await;
     if let Some(r) = g.as_ref() {
-        return Ok(me_of(&r.node));
+        return Ok(me_of(&app, &r.node));
     }
     let state = match crate::vault::get(&app, NS, KEY)? {
         Some(b) => State::from_bytes(&b).map_err(|e| e.to_string())?,
@@ -153,7 +165,7 @@ pub async fn pharos_start(app: AppHandle, name: Option<String>) -> Result<Me, St
             tokio::time::sleep(TICK).await;
         }
     });
-    let me = me_of(&node);
+    let me = me_of(&app, &node);
     *g = Some(Running { node, tasks: vec![forward, rounds] });
     Ok(me)
 }
@@ -181,25 +193,42 @@ pub async fn stop(app: &AppHandle) {
 
 #[tauri::command]
 pub async fn pharos_me(app: AppHandle) -> Result<Me, String> {
-    Ok(me_of(&node(&app).await?))
+    Ok(me_of(&app, &node(&app).await?))
 }
 
 #[tauri::command]
 pub async fn pharos_set_name(app: AppHandle, name: String) -> Result<Me, String> {
     let n = node(&app).await?;
     n.set_name(&name).map_err(|e| e.to_string())?;
-    Ok(me_of(&n))
+    Ok(me_of(&app, &n))
 }
 
 #[tauri::command]
 /// Use a Relay: `text` is its code (`pharos-relay:…`, from its page in Tor
-/// Browser or `relay code`, scanned or pasted) or its bare .onion address;
-/// empty means none. Enigma connects to it before saving.
+/// Browser or `relay code`, scanned or pasted), its owner's code
+/// (`pharos-owner:…`, from `relay owner`) or its bare .onion address; empty
+/// means none. Enigma connects to it before saving.
 pub async fn pharos_set_relay(app: AppHandle, text: Option<String>) -> Result<Me, String> {
     let n = node(&app).await?;
     let target = pharos_node::parse_relay(text.as_deref().unwrap_or("")).map_err(|e| e.to_string())?;
+    let owner = target.as_ref().and_then(|t| t.owner.clone());
     n.set_relay(target.map(|t| t.onion)).await.map_err(|e| e.to_string())?;
-    Ok(me_of(&n))
+    match owner {
+        Some(key) => crate::vault::put(&app, NS, OWNER, &key.to_bytes())?,
+        // Another Relay, or none: the old one's key is of no use and is not kept.
+        None if owner_key(&app, &n).is_none() => crate::vault::delete(&app, NS, OWNER)?,
+        None => {}
+    }
+    Ok(me_of(&app, &n))
+}
+
+/// How full our own Relay is (needs its owner's code). Asked over Tor: it
+/// can take a while.
+#[tauri::command]
+pub async fn pharos_relay_status(app: AppHandle) -> Result<pharos_node::relay::Status, String> {
+    let n = node(&app).await?;
+    let key = owner_key(&app, &n).ok_or("this Enigma does not hold the owner's code of its Relay")?;
+    n.relay_status(&key).await.map_err(|e| e.to_string())
 }
 
 /// What to show a friend: `code` as the QR (short; it works while this Enigma

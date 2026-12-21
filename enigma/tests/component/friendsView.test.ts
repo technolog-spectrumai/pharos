@@ -162,6 +162,52 @@ describe("Friends", () => {
     expect(w.find("[data-testid=save-settings]").exists()).toBe(false);
   });
 
+  it("shows your own Relay's status when Enigma holds its owner's code", async () => {
+    const onion = "fivcukrkfivcukrkfivcukrkfivcukrkfivcukrkfivcukrkfivjcrid.onion";
+    const status = {
+      name: "Alice's Pi", version: "0.1.0", up_secs: 3 * 86400 + 4 * 3600 + 59, mailboxes: 2, messages: 7, message_bytes: 1536 * 1024,
+      oldest_message_secs: 5 * 3600 + 12 * 60, records: 3, pairings: 1, max_mailboxes: 10000, message_ttl_days: 14,
+      database_bytes: 9 * 1024 * 1024, disk_free_bytes: 20 * 1024 ** 3, disk_encrypted: false,
+    };
+    replies.pharos_start = { ...ME, relay: onion, relay_owner: true };
+    replies.pharos_relay_status = status;
+    const w = view();
+    await flushPromises();
+    await w.get("button[aria-label='You and your Relay']").trigger("click");
+    await flushPromises();
+    const rows = w.get("[data-testid=relay-status-rows]").text();
+    expect(rows).toContain("Alice's Pi, version 0.1.0, up for 3 d 4 h");
+    expect(rows).toContain("7 messages (1.5 MB)");
+    expect(rows).toContain("The oldest has waited 5 h 12 min; one is dropped after 14 days");
+    expect(rows).toContain("2 of 10000");
+    expect(rows).toContain("Database 9.0 MB, 20 GB free");
+    expect(w.get("[data-testid=relay-status-unencrypted]").text()).toContain("NOT encrypted");
+
+    // "Ask again" asks again; a refusal is shown in place of the numbers.
+    replies.pharos_relay_status = new Error("the Relay does not accept this owner's code");
+    await w.get("[data-testid=relay-status-refresh]").trigger("click");
+    await flushPromises();
+    expect(calls.filter(([c]) => c === "pharos_relay_status").length).toBe(2);
+    expect(w.get("[data-testid=relay-status-error]").text()).toContain("does not accept");
+    expect(w.find("[data-testid=relay-status-rows]").exists()).toBe(false);
+  });
+
+  it("says how to get the status when the Relay was given by its public code", async () => {
+    replies.pharos_start = { ...ME, relay: "fivcukrkfivcukrkfivcukrkfivcukrkfivcukrkfivcukrkfivjcrid.onion" };
+    const w = view();
+    await flushPromises();
+    await w.get("button[aria-label='You and your Relay']").trigger("click");
+    await flushPromises();
+    expect(w.get("[data-testid=relay-status-hint]").text()).toContain("relay owner");
+    expect(calls.some(([c]) => c === "pharos_relay_status")).toBe(false);
+    // With no Relay there is nothing to show.
+    replies.pharos_start = ME;
+    const none = view();
+    await flushPromises();
+    await none.get("button[aria-label='You and your Relay']").trigger("click");
+    expect(none.find("[data-testid=relay-status]").exists()).toBe(false);
+  });
+
   it("keeps the dialog open with the reason when a Relay cannot be used", async () => {
     replies.pharos_set_relay = new Error("not a Relay code or a .onion address (a typo fails the address's checksum)");
     const w = view();

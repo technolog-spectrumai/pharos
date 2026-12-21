@@ -35,6 +35,18 @@ pub enum Refusal {
 
 pub type Outcome<T> = std::result::Result<T, Refusal>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Totals {
+    pub mailboxes: u64,
+    pub messages: u64,
+    /// Sealed bytes waiting in all mailboxes.
+    pub message_bytes: u64,
+    pub records: u64,
+    pub pairings: u64,
+    /// How long the oldest waiting message has waited.
+    pub oldest_message_secs: Option<u64>,
+}
+
 pub struct Fetched {
     pub seq: i64,
     pub blob: Vec<u8>,
@@ -248,6 +260,23 @@ impl Store {
         }
         self.db().execute("VACUUM INTO ?1", [to.to_string_lossy()])?;
         Ok(())
+    }
+
+    /// How full it is, in totals only: nothing here tells one mailbox from another.
+    pub fn totals(&self, now: u64) -> Result<Totals> {
+        let db = self.db();
+        let n = |sql: &str| -> Result<u64> { Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?.max(0) as u64) };
+        let soonest: Option<i64> = db.query_row("SELECT MIN(expires) FROM message", [], |r| r.get(0))?;
+        let ttl = self.limits.message_ttl_days * 86_400;
+        Ok(Totals {
+            mailboxes: n("SELECT COUNT(*) FROM mailbox")?,
+            messages: n("SELECT COUNT(*) FROM message")?,
+            message_bytes: n("SELECT COALESCE(SUM(LENGTH(blob)), 0) FROM message")?,
+            records: n("SELECT COUNT(*) FROM record")?,
+            pairings: n("SELECT COUNT(*) FROM pairing")?,
+            // A message expires `ttl` after it came, so the soonest to expire is the oldest.
+            oldest_message_secs: soonest.map(|e| (now + ttl).saturating_sub(e.max(0) as u64)),
+        })
     }
 
     /// Rows per table, for `relay status`.

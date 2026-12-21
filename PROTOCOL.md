@@ -170,6 +170,7 @@ HTTP/1.1 over its onion. Ids and tokens are lower-case hex; a token goes in
 | `GET /v1/record/{id}` | – | → the record, or 404 |
 | `PUT /v1/pairing/{token}` | – | reply → 201, or 409 if used |
 | `GET /v1/pairing/{token}` | – | → the reply once, then 404 |
+| `GET /v1/owner/status` | owner token | → the status below; without the right token 404, like any path that does not exist |
 
 Errors: 400 bad id, 401 no token, 403 wrong token, 404, 409, 413 too large,
 429 rate limited, 507 full. Defaults: messages ≤ 256 KiB, 500 and 8 MiB per mailbox,
@@ -194,6 +195,32 @@ RelayCode { v: u8 = 1, onion: [u8; 32] (the onion's ed25519 identity key), name:
 
 The address is derived from `onion` (§3), so a code cannot carry a mistyped
 one. Enigma also takes a bare v3 address; it checks its checksum and version.
+
+**The owner's code and the status.** `relay owner`, on the machine itself,
+prints a second code, for the Enigma of whoever runs the Relay:
+`pharos-owner:` + base32 of the postcard encoding of
+
+```
+OwnerCode { v: u8 = 1, onion: [u8; 32], name: String, token: [u8; 32] }
+```
+
+Enigma takes it wherever it takes a Relay code: it uses that Relay and keeps
+the token (in its vault, beside its state). The token is
+`BLAKE3-keyed(BLAKE3-derive-key("pharos relay owner token v1", master key), owner_code as u32 LE)`,
+where `owner_code` is a number in the Relay's config (default 1): nothing is
+stored for it, raising the number cancels the codes given out before, and 0
+turns the status off. With the token, `GET /v1/owner/status` answers
+
+```
+{ "name", "version", "up_secs",
+  "mailboxes", "messages", "message_bytes", "oldest_message_secs" (null when none wait),
+  "records", "pairings", "max_mailboxes", "message_ttl_days",
+  "database_bytes", "disk_free_bytes" (null if unknown), "disk_encrypted" }
+```
+
+Totals only: no id, no token, nothing per mailbox. It is read-only; there is
+no request that changes a Relay from outside. All tries share one rate-limit
+counter (`requests_per_minute`).
 
 **Directory record**: XChaCha20-Poly1305 under the directory key, associated
 data `pharos/directory/v1`, nonce (24 bytes) ‖ ciphertext, of the JSON

@@ -53,6 +53,22 @@ button) or paste the code (a bare `.onion` address works too), and Save:
 Enigma checks it can reach the Relay first. The address then goes on the
 contact cards you show friends, so they know where your mailbox is.
 
+**Its status in your Enigma.** To see from Enigma how full your Relay is
+(messages waiting, the oldest one's age, disk space, whether the disk is
+encrypted), give Enigma the *owner's* code instead:
+
+```sh
+sudo -u relay relay owner -c /etc/relay/config.yaml   # the owner's code, and a QR in the terminal
+```
+
+Scan or paste it in the same place (**You and your Relay**). It connects
+Enigma to the Relay like the ordinary code, and the dialog then shows "Your
+Relay's status". Keep this code to yourself: it is a secret, and it is not
+the code friends or its page see. If it leaks, raise `owner_code:` in the
+config by one, restart Relay, and run `relay owner` again; `owner_code: 0`
+turns the status off. The status only reads: starting, stopping and settings
+stay on the Pi.
+
 Set `name:` in the config to what the page and the code should call it
 (`Alice's Pi`); `page: false` stops serving the page (the API is unaffected).
 

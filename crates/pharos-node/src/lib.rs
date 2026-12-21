@@ -539,10 +539,39 @@ pub struct RelayTarget {
     pub onion: String,
     /// The name its code carries; a bare address has none.
     pub name: Option<String>,
+    /// From an owner's code (`relay owner`): the right to read its status.
+    pub owner: Option<OwnerKey>,
+}
+
+/// The owner's right to read one Relay's status. Enigma keeps it in the
+/// vault beside the state ([`OwnerKey::to_bytes`]), not in it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OwnerKey {
+    pub onion: String,
+    pub token: [u8; 32],
+}
+
+impl std::fmt::Debug for OwnerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OwnerKey({}, token …)", self.onion)
+    }
+}
+
+impl OwnerKey {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        format!("{}\n{}", self.onion, hex(&self.token)).into_bytes()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (onion, token) = std::str::from_utf8(b).ok()?.split_once('\n')?;
+        let token = data_encoding::HEXLOWER.decode(token.as_bytes()).ok()?.try_into().ok()?;
+        Some(OwnerKey { onion: onion.to_string(), token })
+    }
 }
 
 /// Read a Relay from a code (`pharos-relay:…`, from its page or `relay
-/// code`) or a bare v3 `.onion` address, checksum checked. Empty means none.
+/// code`), an owner's code (`pharos-owner:…`, from `relay owner`) or a bare
+/// v3 `.onion` address, checksum checked. Empty means none.
 pub fn parse_relay(text: &str) -> Result<Option<RelayTarget>> {
     let t = text.trim();
     if t.is_empty() {
@@ -551,11 +580,16 @@ pub fn parse_relay(text: &str) -> Result<Option<RelayTarget>> {
     let prefix = pharos_id::RELAY_PREFIX;
     if t.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
         let c = pharos_id::RelayCode::from_text(t).map_err(|e| anyhow!("that Relay code does not read: {e}"))?;
-        return Ok(Some(RelayTarget { onion: c.onion_address(), name: Some(c.name) }));
+        return Ok(Some(RelayTarget { onion: c.onion_address(), name: Some(c.name), owner: None }));
+    }
+    if pharos_id::is_owner_code(t) {
+        let c = pharos_id::OwnerCode::from_text(t).map_err(|e| anyhow!("that owner's code does not read: {e}"))?;
+        let onion = c.onion_address();
+        return Ok(Some(RelayTarget { owner: Some(OwnerKey { onion: onion.clone(), token: c.token }), onion, name: Some(c.name) }));
     }
     let pk = pharos_rendezvous::parse_onion(t)
         .ok_or_else(|| anyhow!("not a Relay code or a .onion address (a typo fails the address's checksum)"))?;
-    Ok(Some(RelayTarget { onion: pharos_rendezvous::onion_address(&pk), name: None }))
+    Ok(Some(RelayTarget { onion: pharos_rendezvous::onion_address(&pk), name: None, owner: None }))
 }
 
 pub fn parse_fp(s: &str) -> Result<Fingerprint> {
@@ -680,6 +714,15 @@ impl<N: Net> Node<N> {
         self.changed();
         let _ = self.publish_directory().await;
         Ok(())
+    }
+
+    /// How full our Relay is, asked with its owner's key. Refused when the
+    /// key is for another Relay than the one in use.
+    pub async fn relay_status(&self, owner: &OwnerKey) -> Result<relay::Status> {
+        match self.relay() {
+            Some(o) if o == owner.onion => relay::status(&self.inner.net, &o, &owner.token).await,
+            _ => bail!("the owner's code is for another Relay than the one in use"),
+        }
     }
 
     // ── pairing (D1) ──────────────────────────────────────────────────────────
@@ -1496,8 +1539,14 @@ mod tests {
     fn a_relay_is_read_from_its_code_or_its_address() {
         let onion = pharos_rendezvous::onion_address(&[4u8; 32]);
         let code = pharos_id::RelayCode::new(&onion, "Pi").unwrap().to_text();
-        let want = |name: Option<&str>| Some(RelayTarget { onion: onion.clone(), name: name.map(String::from) });
+        let want = |name: Option<&str>| Some(RelayTarget { onion: onion.clone(), name: name.map(String::from), owner: None });
         assert_eq!(parse_relay(&code).unwrap(), want(Some("Pi")));
+        // An owner's code is the same Relay, with the key to its status.
+        let owner = pharos_id::OwnerCode::new(&onion, "Pi", [8; 32]).unwrap().to_text();
+        let key = OwnerKey { onion: onion.clone(), token: [8; 32] };
+        assert_eq!(parse_relay(&owner).unwrap(), Some(RelayTarget { onion: onion.clone(), name: Some("Pi".into()), owner: Some(key.clone()) }));
+        assert_eq!(OwnerKey::from_bytes(&key.to_bytes()), Some(key));
+        assert_eq!(OwnerKey::from_bytes(b"junk"), None);
         assert_eq!(parse_relay(&format!(" {} ", code.to_uppercase())).unwrap(), want(Some("Pi")));
         assert_eq!(parse_relay(&onion).unwrap(), want(None));
         assert_eq!(parse_relay(&onion.to_uppercase()).unwrap(), want(None));

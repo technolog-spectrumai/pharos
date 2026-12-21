@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(90);
@@ -108,6 +108,38 @@ pub async fn take_pairing<N: Net>(net: &N, onion: &str, token: &[u8]) -> Result<
         StatusCode::OK => Ok(Some(b.to_vec())),
         StatusCode::NOT_FOUND => Ok(None),
         s => bail!("Relay refused: {s}"),
+    }
+}
+
+/// How full a Relay is, as it tells its owner (`GET /v1/owner/status`):
+/// totals only, nothing about one mailbox or one friend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub name: String,
+    pub version: String,
+    pub up_secs: u64,
+    pub mailboxes: u64,
+    pub messages: u64,
+    pub message_bytes: u64,
+    /// How long the oldest waiting message has waited; none when nothing waits.
+    pub oldest_message_secs: Option<u64>,
+    pub records: u64,
+    pub pairings: u64,
+    pub max_mailboxes: u64,
+    pub message_ttl_days: u64,
+    pub database_bytes: u64,
+    pub disk_free_bytes: Option<u64>,
+    pub disk_encrypted: bool,
+}
+
+pub async fn status<N: Net>(net: &N, onion: &str, owner_token: &[u8; 32]) -> Result<Status> {
+    let (s, b) = call(net, onion, Method::GET, "/v1/owner/status", Some(owner_token), vec![]).await?;
+    match s {
+        StatusCode::OK => Ok(serde_json::from_slice(&b)?),
+        // A Relay answers a wrong code like a path it does not have.
+        StatusCode::NOT_FOUND => bail!("the Relay does not accept this owner's code: it was replaced or turned off there, or the Relay is older. Run `relay owner` on it and scan the new code"),
+        StatusCode::TOO_MANY_REQUESTS => bail!("the Relay was asked too often; try again in a minute"),
+        s => bail!("Relay refused the status: {s}"),
     }
 }
 
