@@ -65,7 +65,7 @@ ORG_GRADLE_PROJECT_enigmaAllowUnsignedRelease=true \
   npx tauri android build --apk --target aarch64               # a release APK, unsigned
 ```
 
-The APK lands in `enigma/src-tauri/gen/android/app/build/outputs/apk/`. A signed
+The APK lands in `enigma/src-tauri/gen/android/app/build/outputs/apk/`, named `Enigma27-…apk`; on the phone the app is called Enigma27. A signed
 release takes a keystore through `ENIGMA_KEYSTORE_FILE`, `ENIGMA_KEYSTORE_PASSWORD`,
 `ENIGMA_KEY_ALIAS` and `ENIGMA_KEY_PASSWORD`, or `gen/android/keystore.properties`
 (see `keystore.properties.example`). The app is `com.spectrumaipl.enigma`, Android 7.0

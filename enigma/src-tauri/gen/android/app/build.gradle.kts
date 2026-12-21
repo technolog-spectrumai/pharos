@@ -248,6 +248,13 @@ android {
     }
 }
 
+// The APK's file name: Enigma27-universal-release.apk and so on, in place of
+// app-…. The name under the icon is app_name in res/values/strings.xml. The
+// application id stays com.spectrumaipl.enigma, so it installs over earlier builds.
+base {
+    archivesName.set("Enigma27")
+}
+
 // Fail closed: refuse to *start* a release build we cannot sign, rather than
 // spending the Rust compile and handing back an -unsigned.apk. Checked on the
 // task graph so it fires before any work, and only for this module's release
