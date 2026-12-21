@@ -2809,6 +2809,7 @@ dependencies = [
  "pharos-tor",
  "pharos-wire",
  "protasius",
+ "relay",
  "rfd",
  "rusqlite",
  "slint",

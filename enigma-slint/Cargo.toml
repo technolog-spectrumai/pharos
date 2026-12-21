@@ -39,6 +39,9 @@ rusqlite = { version = "0.39", features = ["bundled"] }
 # "Open a picture" and "Save as PNG" dialogs.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 dirs = "6"
+# `--demo` runs a real Relay in the process, to try "Your Relay" without Tor.
+relay = { path = "../relay" }
+tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1.19", features = ["backend-android-activity-06"] }

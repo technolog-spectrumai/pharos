@@ -13,14 +13,17 @@ in a conversation: "Picture…" takes a file, shrinks it to at most 192 KiB
 (the protocol's limit) and sends it whole. A picture is always encoded anew,
 so what a camera writes beside the pixels (place, time, device) is not sent.
 
-It does not have yet: QR by camera, pasting a picture, the Relay
-settings, Polish, idle lock, the panic code, the wipe after wrong
-passphrases. Do not keep anything in it that matters.
+"Relay" (beside "Lock") is where you give Enigma your Relay — its code, its
+owner's code or its address, typed, pasted or from a picture — and, with the
+owner's code (`relay owner` on the Relay), see how full it is.
+
+It does not have yet: QR by camera, pasting a picture, Polish, idle lock,
+the panic code, the wipe after wrong passphrases. Do not keep anything in it that matters.
 
 ## Run
 
 ```sh
-cargo run -p enigma-slint --release -- --demo     # no Tor: a friend "Ada" in the same process answers (ask her for a "picture")
+cargo run -p enigma-slint --release -- --demo     # no Tor: a friend "Ada" in the same process answers (ask her for a "picture"); a demo Relay's two codes are printed in the terminal
 cargo run -p enigma-slint --release               # over Tor
 cargo run -p enigma-slint --release -- --data DIR # keep the profile in DIR
 ```

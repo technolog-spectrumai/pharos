@@ -60,6 +60,7 @@ Approved and built through Stage 6 (2026-11-05). Decisions (work.md): **D1** pai
 - [x] 8.4 Tests with no display: the engine layer on a network in memory, and the window through Slint's test backend
 - [x] 8.5 Linux: runs (software and OpenGL renderers), measured. Android: an arm64 APK builds
 - [x] 8.9 Small pictures in a conversation: a file is shrunk to the 192 KiB limit, encoded anew (no camera metadata), sent whole and shown
+- [x] 8.10 "Your Relay": use a Relay by its code, its owner's code or its address (typed or from a picture), stop using it, and its status with the owner's code
 - [ ] 8.6 On a phone: install the APK and try it (keyboard, Tor start, back button) — needs the owner's phone
 - [ ] 8.7 Windows: not built or run yet
 - [ ] 8.8 QR by camera: not started (desktop and Android need different code; see work.md)

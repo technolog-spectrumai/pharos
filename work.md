@@ -455,4 +455,10 @@ package with its own profile folder, so nothing of the Tauri Enigma changes.
   hand (owner code printed, status read with it, 404 without it and after
   `owner_code` was raised). **Not checked:** in a real Tauri window, and
   over Tor.
-- **Not in the Slint trial yet** (it has no Relay screen): Stage 9.
+- **In the Slint trial** (the owner: "Add the Relay status screen to the
+  Slint trial"): a "Relay" page — which Relay, a field for its code, its
+  owner's code or its address, "From a picture…", "Stop using it", and the
+  status lines. The owner's code leaves the field once taken. `--demo` runs a
+  real Relay in the process and prints its two codes, so the page can be
+  tried without Tor; that is why `enigma-slint` depends on the `relay`
+  crate on desktop (not on Android). English only, like the rest of the trial.

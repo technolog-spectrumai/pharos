@@ -23,6 +23,12 @@ export struct MsgRow {
     picture: image,
 }
 
+export struct StatusRow {
+    label: string,
+    value: string,
+    warn: bool,
+}
+
 export enum Screen { gate, starting, main }
 
 global Look {
@@ -402,6 +408,172 @@ component Pairing inherits Rectangle {
     }
 }
 
+component RelayPage inherits Rectangle {
+    // The Relay in use ("" for none) and whether we hold its owner's code.
+    in property <string> onion;
+    in property <bool> owner;
+    in property <bool> busy;
+    in property <string> note;
+    in property <bool> note-bad;
+    in property <[StatusRow]> status;
+    in property <bool> status-busy;
+    in property <string> status-error;
+    callback close();
+    callback save(string);
+    callback remove();
+    callback from-picture();
+    callback refresh();
+
+    // An owner's code is a secret: it leaves the field once it is taken.
+    changed busy => {
+        if !root.busy && !root.note-bad {
+            code.text = "";
+        }
+    }
+
+    background: Look.back;
+
+    ScrollView {
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Button {
+                    text: "‹ Back";
+                    clicked => {
+                        root.close();
+                    }
+                }
+
+                Title {
+                    text: "Your Relay";
+                    vertical-alignment: center;
+                }
+            }
+
+            Note {
+                text: "A Relay keeps messages for you while you are offline. Without one, friends reach you only when you are both online.";
+            }
+
+            Text {
+                text: root.onion == "" ? "No Relay" : root.onion;
+                color: Look.text;
+                font-size: 13px;
+                font-family: "monospace";
+                wrap: char-wrap;
+                accessible-label: root.onion == "" ? "No Relay" : "Relay " + root.onion;
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                code := LineEdit {
+                    placeholder-text: "pharos-relay:…, pharos-owner:… or …onion";
+                    accessible-label: "Relay code";
+                    enabled: !root.busy;
+                    accepted => {
+                        root.save(self.text);
+                    }
+                }
+
+                Button {
+                    text: root.busy ? "Connecting…" : "Use";
+                    primary: true;
+                    enabled: !root.busy && code.text != "";
+                    clicked => {
+                        root.save(code.text);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                spacing: 10px;
+                Button {
+                    text: "From a picture…";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.from-picture();
+                    }
+                }
+
+                if root.onion != "": Button {
+                    text: "Stop using it";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.remove();
+                    }
+                }
+            }
+
+            Text {
+                text: root.note;
+                color: root.note-bad ? Look.bad : Look.accent;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+
+            if root.onion != "": Rectangle {
+                height: 1px;
+                background: Look.line;
+            }
+            if root.onion != "": HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Title {
+                    text: "Its status";
+                    font-size: 16px;
+                    vertical-alignment: center;
+                }
+
+                if root.owner: Button {
+                    text: "Ask again";
+                    horizontal-stretch: 0;
+                    enabled: !root.status-busy;
+                    clicked => {
+                        root.refresh();
+                    }
+                }
+            }
+            if root.onion != "" && !root.owner: Note {
+                text: "To see how full it is, run \"relay owner\" on the Relay itself and paste or open that code above. It is a secret, for you alone; the code on the Relay's page does not show this.";
+            }
+            if root.owner && root.status-busy: Note {
+                text: "Asking the Relay over Tor…";
+            }
+            if root.owner && !root.status-busy && root.status-error != "": Text {
+                text: root.status-error;
+                color: Look.bad;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            if root.owner && !root.status-busy && root.status-error == "": VerticalLayout {
+                spacing: 8px;
+                for row in root.status: HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: row.label;
+                        width: 92px;
+                        color: Look.dim;
+                        font-size: 13px;
+                    }
+
+                    Text {
+                        text: row.value;
+                        color: row.warn ? Look.warn : Look.text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        accessible-label: row.label + ": " + row.value;
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     in property <Screen> screen: Screen.gate;
     in property <bool> vault-exists;
@@ -423,6 +595,15 @@ export component AppWindow inherits Window {
     in property <bool> pair-note-bad;
     in property <string> pair-reply;
     in property <bool> pair-busy;
+    in-out property <bool> relay-open;
+    in property <string> relay-onion;
+    in property <bool> relay-owner;
+    in property <bool> relay-busy;
+    in property <string> relay-note;
+    in property <bool> relay-note-bad;
+    in property <[StatusRow]> relay-status;
+    in property <bool> relay-status-busy;
+    in property <string> relay-status-error;
 
     callback unlock(string);
     callback setup(string, string, string);
@@ -434,6 +615,11 @@ export component AppWindow inherits Window {
     callback take-code(string);
     callback from-picture();
     callback save-qr();
+    callback relay-opened();
+    callback relay-save(string);
+    callback relay-remove();
+    callback relay-from-picture();
+    callback relay-refresh();
 
     // Show the newest message.
     public function to-end() {
@@ -496,7 +682,7 @@ export component AppWindow inherits Window {
     }
     // The list and the conversation: side by side, or one at a time when narrow.
     Rectangle {
-        visible: root.screen == Screen.main && !root.pairing;
+        visible: root.screen == Screen.main && !root.pairing && !root.relay-open;
         Rectangle {
             visible: !root.narrow || root.current == "";
             x: 0px;
@@ -526,7 +712,18 @@ export component AppWindow inherits Window {
                     }
 
                     Button {
+                        text: "Relay";
+                        accessible-label: "Your Relay";
+                        horizontal-stretch: 0;
+                        clicked => {
+                            root.relay-open = true;
+                            root.relay-opened();
+                        }
+                    }
+
+                    Button {
                         text: "Lock";
+                        horizontal-stretch: 0;
                         clicked => {
                             root.lock();
                         }
@@ -681,6 +878,31 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.screen == Screen.main && root.relay-open: RelayPage {
+        onion: root.relay-onion;
+        owner: root.relay-owner;
+        busy: root.relay-busy;
+        note: root.relay-note;
+        note-bad: root.relay-note-bad;
+        status: root.relay-status;
+        status-busy: root.relay-status-busy;
+        status-error: root.relay-status-error;
+        close => {
+            root.relay-open = false;
+        }
+        save(t) => {
+            root.relay-save(t);
+        }
+        remove => {
+            root.relay-remove();
+        }
+        from-picture => {
+            root.relay-from-picture();
+        }
+        refresh => {
+            root.relay-refresh();
+        }
+    }
     if root.screen == Screen.main && root.pairing: Pairing {
         qr: root.pair-qr;
         code: root.pair-code;

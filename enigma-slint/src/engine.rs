@@ -16,6 +16,8 @@ use std::time::Duration;
 const NS: &str = "pharos";
 const KEY: &str = "state";
 const IMG_NS: &str = "pharos-img";
+/// The owner's key to our Relay's status, as in the Tauri app.
+const OWNER: &str = "relay-owner";
 
 /// Argon2id costs for a new vault: `enigma/src-tauri/build_config.yaml`.
 pub const KDF: gervasius::KdfParams = gervasius::KdfParams { m_cost_kib: 65536, t_cost: 3, p_cost: 4, out_len: 32 };
@@ -152,7 +154,7 @@ pub enum Taken {
 
 /// One entry for every code Enigma reads, from the camera, a picture or the
 /// clipboard: a pairing code, a card, a reply, a Relay code.
-pub async fn take_code<N: Net>(node: &Node<N>, text: &str) -> Result<Taken> {
+pub async fn take_code<N: Net>(vault: &Vault, node: &Node<N>, text: &str) -> Result<Taken> {
     let text = text.trim();
     let lower = text.to_ascii_lowercase();
     if lower.starts_with(pharos_id::PAIR_PREFIX) || lower.starts_with(pharos_id::CARD_PREFIX) {
@@ -161,12 +163,101 @@ pub async fn take_code<N: Net>(node: &Node<N>, text: &str) -> Result<Taken> {
     } else if lower.starts_with(pharos_id::REPLY_PREFIX) {
         node.accept_reply(text)?;
         Ok(Taken::Reply)
-    } else if lower.starts_with(pharos_id::RELAY_PREFIX) {
-        let target = pharos_node::parse_relay(text)?.ok_or_else(|| anyhow!("that Relay code is empty"))?;
-        node.set_relay(Some(target.onion)).await?;
+    } else if lower.starts_with(pharos_id::RELAY_PREFIX) || lower.starts_with(pharos_id::OWNER_PREFIX) {
+        set_relay(vault, node, text).await?;
         Ok(Taken::Relay)
     } else {
         bail!("that is not a Pharos code (pharos-pair:, pharos-card:, pharos-reply: or pharos-relay:)")
+    }
+}
+
+/// Use a Relay: its code (`pharos-relay:…`), its owner's code
+/// (`pharos-owner:…`, from `relay owner`) or its .onion address; empty for
+/// none. Enigma connects to it first. An owner's code also leaves the key to
+/// the Relay's status in the vault; changing Relay drops the old key.
+pub async fn set_relay<N: Net>(vault: &Vault, node: &Node<N>, text: &str) -> Result<()> {
+    let target = pharos_node::parse_relay(text)?;
+    let owner = target.as_ref().and_then(|t| t.owner.clone());
+    node.set_relay(target.map(|t| t.onion)).await?;
+    match owner {
+        Some(key) => vault.put(NS, OWNER, &key.to_bytes())?,
+        None if owner_key(vault, node).is_none() => {
+            let _ = vault.store.lock().unwrap().delete(NS, OWNER);
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// The stored owner's key, if it is for the Relay in use.
+pub fn owner_key<N: Net>(vault: &Vault, node: &Node<N>) -> Option<pharos_node::OwnerKey> {
+    let key = pharos_node::OwnerKey::from_bytes(&vault.get(NS, OWNER).ok()??)?;
+    (Some(&key.onion) == node.relay().as_ref()).then_some(key)
+}
+
+/// How full our own Relay is; needs its owner's code. Asked over Tor.
+pub async fn relay_status<N: Net>(vault: &Vault, node: &Node<N>) -> Result<pharos_node::relay::Status> {
+    let key = owner_key(vault, node).ok_or_else(|| anyhow!("this Enigma does not hold the owner's code of its Relay"))?;
+    node.relay_status(&key).await
+}
+
+/// One line of the status screen. `warn`: something the owner should act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusLine {
+    pub label: String,
+    pub value: String,
+    pub warn: bool,
+}
+
+/// A Relay's status as the lines its owner reads.
+pub fn status_lines(s: &pharos_node::relay::Status) -> Vec<StatusLine> {
+    let line = |label: &str, value: String, warn: bool| StatusLine { label: label.into(), value, warn };
+    let waiting = match s.oldest_message_secs {
+        Some(age) => format!("{} messages ({}). The oldest has waited {}; one is dropped after {} days.", s.messages, bytes_text(s.message_bytes), span_text(age), s.message_ttl_days),
+        None => format!("{} messages ({}).", s.messages, bytes_text(s.message_bytes)),
+    };
+    let free = s.disk_free_bytes.map(bytes_text).unwrap_or_else(|| "?".into());
+    // Little room left for what a full set of mailboxes could hold is worth a look.
+    let low = s.disk_free_bytes.is_some_and(|f| f < 512 * 1024 * 1024);
+    vec![
+        line("Running", format!("{}, version {}, up for {}", s.name, s.version, span_text(s.up_secs)), false),
+        line("Waiting", waiting, false),
+        line("Mailboxes", format!("{} of {}", s.mailboxes, s.max_mailboxes), s.mailboxes >= s.max_mailboxes),
+        line("Also kept", format!("{} address records, {} pairing replies", s.records, s.pairings), false),
+        line("Disk", format!("Database {}, {free} free.", bytes_text(s.database_bytes)), low),
+        if s.disk_encrypted {
+            line("Encryption", "The disk is encrypted.".into(), false)
+        } else {
+            line("Encryption", "The disk is NOT encrypted: see the Relay's guide.".into(), true)
+        },
+    ]
+}
+
+/// 1536 → "1.5 KB". Powers of 1024, one decimal below 10.
+pub fn bytes_text(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let (mut v, mut i) = (n as f64, 0);
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i > 0 && v < 10.0 {
+        format!("{v:.1} {}", UNITS[i])
+    } else {
+        format!("{} {}", v.round(), UNITS[i])
+    }
+}
+
+/// Seconds as their two largest parts: "3 d 4 h", "5 h 12 min", "0 min".
+pub fn span_text(secs: u64) -> String {
+    let min = secs / 60;
+    let (d, h, m) = (min / 1440, min % 1440 / 60, min % 60);
+    if d > 0 {
+        format!("{d} d {h} h")
+    } else if h > 0 {
+        format!("{h} h {m} min")
+    } else {
+        format!("{m} min")
     }
 }
 
@@ -356,6 +447,34 @@ pub mod demo {
     use pharos_node::net::MemNet;
 
     const ADA: &str = "demo-ada";
+
+    /// A real Relay (the library behind the `relay` binary) on loopback,
+    /// reachable on the demo network. Returns its code and its owner's code,
+    /// as `relay code` and `relay owner` would print them.
+    #[cfg(not(target_os = "android"))]
+    pub async fn relay(net: &MemNet) -> Result<(String, String)> {
+        use ::relay::{api, config::Limits, masterkey::MasterKey, store::Store};
+        let onion = pharos_rendezvous_onion();
+        let key = [0x52; 32];
+        let store = Store::in_memory(MasterKey::from_bytes(&key), Limits::default())?;
+        let token = MasterKey::from_bytes(&key).owner_token(1);
+        let owner = api::Owner { token, name: "Demo Pi".into(), started: pharos_node::system_secs(), data_dir: std::env::temp_dir(), disk_encrypted: false };
+        let app = api::router(Arc::new(api::AppState { store, limiter: api::Limiter::new(1000), clock: pharos_node::system_secs, owner: Some(owner) }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        net.route_tcp(&onion, l.local_addr()?);
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                tokio::spawn(::relay::serve_conn(s, app.clone()));
+            }
+        });
+        Ok((pharos_id::RelayCode::new(&onion, "Demo Pi")?.to_text(), pharos_id::OwnerCode::new(&onion, "Demo Pi", token)?.to_text()))
+    }
+
+    /// A well-formed onion address for the demo Relay (any 32 bytes make one).
+    #[cfg(not(target_os = "android"))]
+    fn pharos_rendezvous_onion() -> String {
+        pharos_id::RelayCode { v: 1, onion: [0x50; 32], name: "x".into() }.onion_address()
+    }
 
     pub async fn friend(vault: &Vault, net: MemNet, me: &Node<MemNet>) -> Result<()> {
         let saved = vault.get(NS, ADA)?;

@@ -76,7 +76,7 @@ async fn friends_pair_from_a_picture_of_the_code_and_write() {
     std::fs::write(&picture, pharos_qr::png(&code).unwrap()).unwrap();
     let read = read_picture(&picture).unwrap();
     assert_eq!(read, code);
-    assert_eq!(take_code(&bob.session.node, &read).await.unwrap(), Taken::Friend { name: "Ada".into(), reply: None });
+    assert_eq!(take_code(&bob.vault, &bob.session.node, &read).await.unwrap(), Taken::Friend { name: "Ada".into(), reply: None });
     wait_for(&mut ada.events, |e| matches!(e, Event::FriendAdded { .. })).await;
 
     let ada_row = &engine::friend_lines(&bob.session.node)[0];
@@ -108,9 +108,9 @@ async fn friends_pair_from_a_picture_of_the_code_and_write() {
 async fn what_is_not_a_code_or_not_a_picture_of_one_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let p = peer(dir.path(), &MemNet::default(), "Ada");
-    assert!(take_code(&p.session.node, "hello").await.unwrap_err().to_string().contains("not a Pharos code"));
-    assert!(take_code(&p.session.node, "pharos-pair:AAAA").await.is_err());
-    assert!(take_code(&p.session.node, "pharos-relay:AAAA").await.is_err());
+    assert!(take_code(&p.vault, &p.session.node, "hello").await.unwrap_err().to_string().contains("not a Pharos code"));
+    assert!(take_code(&p.vault, &p.session.node, "pharos-pair:AAAA").await.is_err());
+    assert!(take_code(&p.vault, &p.session.node, "pharos-relay:AAAA").await.is_err());
 
     let text = dir.path().join("note.png");
     std::fs::write(&text, b"not a picture").unwrap();
@@ -190,7 +190,7 @@ async fn a_picture_file_is_sent_and_shown_at_the_friend() {
     let mut ada = peer(da.path(), &net, "Ada");
     let mut bob = peer(db.path(), &net, "Bob");
     let code = ada.session.node.my_pair_code().await.unwrap();
-    take_code(&bob.session.node, &code).await.unwrap();
+    take_code(&bob.vault, &bob.session.node, &code).await.unwrap();
     wait_for(&mut ada.events, |e| matches!(e, Event::FriendAdded { .. })).await;
     let ada_id = engine::friend_lines(&bob.session.node)[0].id.clone();
     let ada_fp = pharos_node::parse_fp(&ada_id).unwrap();
@@ -211,4 +211,59 @@ async fn a_picture_file_is_sent_and_shown_at_the_friend() {
     assert_eq!(w * 3, h * 4);
     ada.session.stop();
     bob.session.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owners_code_gives_the_relay_and_its_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = MemNet::default();
+    let (code, owner_code) = engine::demo::relay(&net).await.unwrap();
+    let p = peer(dir.path(), &net, "Ada");
+    let node = &p.session.node;
+
+    // The public code: the Relay is used, its status is not ours to read.
+    assert_eq!(take_code(&p.vault, node, &code).await.unwrap(), Taken::Relay);
+    let onion = node.relay().unwrap();
+    assert!(engine::owner_key(&p.vault, node).is_none());
+    assert!(engine::relay_status(&p.vault, node).await.unwrap_err().to_string().contains("owner's code"));
+
+    // The owner's code: the same Relay, and now the status.
+    engine::set_relay(&p.vault, node, &owner_code).await.unwrap();
+    assert_eq!(node.relay().unwrap(), onion);
+    let s = engine::relay_status(&p.vault, node).await.unwrap();
+    assert_eq!((s.name.as_str(), s.messages, s.disk_encrypted), ("Demo Pi", 0, false));
+
+    // Its bare address again keeps the key; no Relay drops it, for good.
+    engine::set_relay(&p.vault, node, &onion).await.unwrap();
+    assert!(engine::owner_key(&p.vault, node).is_some());
+    engine::set_relay(&p.vault, node, "").await.unwrap();
+    assert_eq!(node.relay(), None);
+    engine::set_relay(&p.vault, node, &code).await.unwrap();
+    assert!(engine::owner_key(&p.vault, node).is_none());
+    p.session.stop();
+}
+
+#[test]
+fn a_status_reads_as_lines_with_what_needs_care_marked() {
+    let mut s = pharos_node::relay::Status {
+        name: "Pi".into(), version: "0.1.0".into(), up_secs: 3 * 86400 + 4 * 3600 + 59, mailboxes: 2, messages: 7, message_bytes: 1536 * 1024,
+        oldest_message_secs: Some(5 * 3600 + 12 * 60), records: 3, pairings: 1, max_mailboxes: 10000, message_ttl_days: 14,
+        database_bytes: 9 * 1024 * 1024, disk_free_bytes: Some(20 * 1024 * 1024 * 1024), disk_encrypted: true,
+    };
+    let lines = engine::status_lines(&s);
+    let value = |label: &str| lines.iter().find(|l| l.label == label).unwrap().value.clone();
+    assert_eq!(value("Running"), "Pi, version 0.1.0, up for 3 d 4 h");
+    assert_eq!(value("Waiting"), "7 messages (1.5 MB). The oldest has waited 5 h 12 min; one is dropped after 14 days.");
+    assert_eq!(value("Disk"), "Database 9.0 MB, 20 GB free.");
+    assert!(lines.iter().all(|l| !l.warn));
+
+    s.disk_encrypted = false;
+    s.disk_free_bytes = Some(100 * 1024 * 1024);
+    s.oldest_message_secs = None;
+    s.messages = 0;
+    s.message_bytes = 0;
+    let lines = engine::status_lines(&s);
+    assert_eq!(lines.iter().filter(|l| l.warn).map(|l| l.label.as_str()).collect::<Vec<_>>(), ["Disk", "Encryption"]);
+    assert_eq!(lines[1].value, "0 messages (0 B).");
+    assert_eq!((engine::span_text(59), engine::bytes_text(1023)), ("0 min".into(), "1023 B".into()));
 }

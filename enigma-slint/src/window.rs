@@ -2,7 +2,7 @@
 //! Callbacks hand work to the runtime; results come back through
 //! `upgrade_in_event_loop`.
 
-use crate::engine::{self, demo, FriendLine, MsgLine, Session, Taken, Vault};
+use crate::engine::{self, demo, FriendLine, MsgLine, Session, StatusLine, Taken, Vault};
 use anyhow::Result;
 use pharos_node::net::{MemNet, Net, TorNet};
 use pharos_node::{parse_fp, Event, Node};
@@ -85,6 +85,12 @@ pub fn run(opts: Options) -> Result<()> {
         ui.set_current("".into());
         ui.set_talk_note("".into());
         ui.set_pairing(false);
+        ui.set_relay_open(false);
+        ui.set_relay_onion("".into());
+        ui.set_relay_owner(false);
+        ui.set_relay_note("".into());
+        ui.set_relay_status(ModelRc::default());
+        ui.set_relay_status_error("".into());
         ui.set_pair_code("".into());
         ui.set_pair_reply("".into());
         ui.set_pair_note("".into());
@@ -149,6 +155,12 @@ async fn begin(ctx: &Arc<Ctx>, name: String) -> Result<()> {
         }
         Mode::Demo => {
             let net = MemNet::default();
+            // A Relay to try "Your Relay" with: its codes are printed, as on a Pi.
+            #[cfg(not(target_os = "android"))]
+            {
+                let (code, owner) = demo::relay(&net).await?;
+                eprintln!("demo Relay, as `relay code` prints it:\n  {code}\nand as `relay owner` prints it (the status):\n  {owner}");
+            }
             let s = attach(ctx, net.clone(), &name, Duration::from_secs(2))?;
             demo::friend(&ctx.vault, net, &s.node).await?;
         }
@@ -261,6 +273,36 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
         let (c1, n) = (c.clone(), node.clone());
         ui.on_take_code(move |text| take(&c1, &n, text.to_string()));
 
+        // Your Relay: which one, and (with its owner's code) how full it is.
+        let (c1, n) = (c.clone(), node.clone());
+        ui.on_relay_opened(move || {
+            let ui = c1.ui.unwrap();
+            ui.set_relay_note("".into());
+            show_relay(&c1, &n, &ui);
+            ask_status(&c1, &n);
+        });
+        let (c1, n) = (c.clone(), node.clone());
+        ui.on_relay_refresh(move || ask_status(&c1, &n));
+        let (c1, n) = (c.clone(), node.clone());
+        ui.on_relay_save(move |text| use_relay(&c1, &n, text.to_string()));
+        let (c1, n) = (c.clone(), node.clone());
+        ui.on_relay_remove(move || use_relay(&c1, &n, String::new()));
+        let (c1, n) = (c.clone(), node.clone());
+        ui.on_relay_from_picture(move || {
+            let (c2, n) = (c1.clone(), n.clone());
+            c1.rt.spawn(async move {
+                let Some(path) = pick_picture("A picture of the Relay's QR code").await else { return };
+                match tokio::task::spawn_blocking(move || engine::read_picture(&path)).await {
+                    Ok(Ok(text)) => {
+                        let c3 = c2.clone();
+                        c2.ui(move |_| use_relay(&c3, &n, text));
+                    }
+                    Ok(Err(e)) => relay_note(&c2, sentence(&e), true),
+                    Err(_) => relay_note(&c2, "The picture could not be read.".into(), true),
+                }
+            });
+        });
+
         let (c1, n) = (c.clone(), node.clone());
         ui.on_from_picture(move || {
             let (c2, n) = (c1.clone(), n.clone());
@@ -303,7 +345,7 @@ fn take<N: Net>(ctx: &Arc<Ctx>, node: &Node<N>, text: String) {
     ui.set_pair_note_bad(false);
     let (c, n) = (ctx.clone(), node.clone());
     ctx.rt.spawn(async move {
-        let taken = engine::take_code(&n, &text).await;
+        let taken = engine::take_code(&c.vault, &n, &text).await;
         let friends = engine::friend_lines(&n);
         let me_relay = n.relay();
         c.ui(move |ui| {
@@ -322,6 +364,77 @@ fn take<N: Net>(ctx: &Arc<Ctx>, node: &Node<N>, text: String) {
                 }
             }
         });
+    });
+}
+
+/// The Relay in use and whether its status is ours to read; main thread.
+fn show_relay<N: Net>(ctx: &Arc<Ctx>, node: &Node<N>, ui: &AppWindow) {
+    ui.set_relay_onion(node.relay().unwrap_or_default().into());
+    ui.set_relay_owner(engine::owner_key(&ctx.vault, node).is_some());
+}
+
+/// Use the Relay `text` names (empty: none); main thread. Enigma connects to
+/// it first, which over Tor can take a minute.
+fn use_relay<N: Net>(ctx: &Arc<Ctx>, node: &Node<N>, text: String) {
+    let ui = ctx.ui.unwrap();
+    ui.set_relay_busy(true);
+    ui.set_relay_note(if text.trim().is_empty() { "" } else { "Connecting to the Relay over Tor…" }.into());
+    ui.set_relay_note_bad(false);
+    let (c, n) = (ctx.clone(), node.clone());
+    ctx.rt.spawn(async move {
+        let done = engine::set_relay(&c.vault, &n, &text).await;
+        let c2 = c.clone();
+        c.ui(move |ui| {
+            ui.set_relay_busy(false);
+            show_relay(&c2, &n, &ui);
+            match done {
+                Ok(()) => {
+                    ui.set_relay_note(if n.relay().is_some() { "This is now your Relay." } else { "You use no Relay now." }.into());
+                    ui.set_relay_status(ModelRc::default());
+                    ui.set_relay_status_error("".into());
+                    ask_status(&c2, &n);
+                }
+                Err(e) => {
+                    ui.set_relay_note(sentence(&e).into());
+                    ui.set_relay_note_bad(true);
+                }
+            }
+        });
+    });
+}
+
+/// Ask our Relay how full it is, if we hold its owner's code; main thread.
+fn ask_status<N: Net>(ctx: &Arc<Ctx>, node: &Node<N>) {
+    let ui = ctx.ui.unwrap();
+    if engine::owner_key(&ctx.vault, node).is_none() || ui.get_relay_status_busy() {
+        return;
+    }
+    ui.set_relay_status_busy(true);
+    let (c, n) = (ctx.clone(), node.clone());
+    ctx.rt.spawn(async move {
+        let status = engine::relay_status(&c.vault, &n).await;
+        c.ui(move |ui| {
+            ui.set_relay_status_busy(false);
+            match status {
+                Ok(s) => {
+                    ui.set_relay_status(status_rows(engine::status_lines(&s)));
+                    ui.set_relay_status_error("".into());
+                }
+                Err(e) => ui.set_relay_status_error(sentence(&e).into()),
+            }
+        });
+    });
+}
+
+fn status_rows(lines: Vec<StatusLine>) -> ModelRc<StatusRow> {
+    let rows: Vec<StatusRow> = lines.into_iter().map(|l| StatusRow { label: l.label.into(), value: l.value.into(), warn: l.warn }).collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn relay_note(ctx: &Arc<Ctx>, text: String, bad: bool) {
+    ctx.ui(move |ui| {
+        ui.set_relay_note(text.into());
+        ui.set_relay_note_bad(bad);
     });
 }
 
@@ -489,6 +602,49 @@ mod tests {
         one(&ui, "Unlock").invoke_accessible_default_action();
 
         assert_eq!(*asked.borrow(), ["setup Ada/pass/pass", "unlock secret"]);
+    }
+
+    /// "Your Relay": without the owner's code it says how to get one; with
+    /// it, the status lines, or the Relay's refusal in their place.
+    #[test]
+    fn the_relay_screen_shows_the_status_only_to_its_owner() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.show().unwrap();
+        ui.set_screen(Screen::Main);
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let a = asked.clone();
+        ui.on_relay_opened(move || a.borrow_mut().push("opened".into()));
+        let a = asked.clone();
+        ui.on_relay_save(move |t| a.borrow_mut().push(format!("save {t}")));
+        let a = asked.clone();
+        ui.on_relay_refresh(move || a.borrow_mut().push("refresh".into()));
+        let a = asked.clone();
+        ui.on_relay_remove(move || a.borrow_mut().push("remove".into()));
+        let has = |label: &str| ElementHandle::find_by_accessible_label(&ui, label).count();
+
+        one(&ui, "Your Relay").invoke_accessible_default_action();
+        assert_eq!((has("No Relay"), has("Stop using it"), has("Ask again")), (1, 0, 0));
+        one(&ui, "Relay code").set_accessible_value("pharos-owner:ABC");
+        one(&ui, "Use").invoke_accessible_default_action();
+
+        // The Relay by its public code: no status, and why.
+        ui.set_relay_onion("abc.onion".into());
+        assert_eq!((has("Relay abc.onion"), has("Stop using it"), has("Ask again")), (1, 1, 0));
+
+        // With the owner's code: the lines, one of them a warning.
+        ui.set_relay_owner(true);
+        let line = |label: &str, value: &str, warn| StatusLine { label: label.into(), value: value.into(), warn };
+        ui.set_relay_status(status_rows(vec![line("Waiting", "7 messages (1.5 MB).", false), line("Encryption", "The disk is NOT encrypted: see the Relay's guide.", true)]));
+        assert_eq!((has("Waiting: 7 messages (1.5 MB)."), has("Encryption: The disk is NOT encrypted: see the Relay's guide.")), (1, 1));
+        one(&ui, "Ask again").invoke_accessible_default_action();
+        one(&ui, "Stop using it").invoke_accessible_default_action();
+
+        // A refusal takes the lines' place.
+        ui.set_relay_status_error("The Relay does not accept this owner's code.".into());
+        assert_eq!((has("Waiting: 7 messages (1.5 MB)."), has("The Relay does not accept this owner's code.")), (0, 1));
+
+        assert_eq!(*asked.borrow(), ["opened", "save pharos-owner:ABC", "refresh", "remove"]);
     }
 
     /// The main screen shows what the engine hands it, and a click opens a friend.
