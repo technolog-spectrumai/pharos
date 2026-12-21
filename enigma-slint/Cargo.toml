@@ -28,6 +28,9 @@ gervasius = { path = "../crates/gervasius" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 anyhow = "1"
+# arti keeps its directory cache in SQLite; compile it in (Android has no
+# libsqlite3 to link, and a desktop package then needs none either).
+rusqlite = { version = "0.39", features = ["bundled"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # "Open a picture" and "Save as PNG" dialogs.
@@ -45,3 +48,18 @@ tempfile = "3"
 # Drives the window in tests with no display (Slint's own test backend; its
 # API is not yet declared stable, so the version is pinned with Slint's).
 i-slint-backend-testing = "=1.19.1"
+
+# The Android test build: cargo apk build -p enigma-slint --lib --release
+[package.metadata.android]
+package = "com.spectrumaipl.enigma.slinttrial"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 24
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Enigma27 Slint trial"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"

@@ -51,6 +51,16 @@ Approved and built through Stage 6 (2026-11-05). Decisions (work.md): **D1** pai
 - [x] 11.6 Key changes: twice a week, in turns (each side's own key weekly); prepared, sent as a message, taken into use when the friend is seen to have it; saved state format 4
 - [ ] 11.7 A run over real Tor (`real-tor.yml`, by hand): pairing by code depends on how fast a new onion becomes reachable
 
+## Stage 8 — Enigma on Slint: the trial (2026-12-21)
+- [x] 8.1 `enigma-slint`: the same engine and vault behind a Slint window — set up or unlock, friends, one conversation, Add a friend; `--demo` runs it without Tor
+- [x] 8.2 `pharos-qr`: the QR drawing out of Relay into a shared crate, and reading a code from a PNG, JPEG or WebP picture
+- [x] 8.3 The pairing code shown as a QR code and saved as a PNG; a friend's code pasted or taken from a picture
+- [x] 8.4 Tests with no display: the engine layer on a network in memory, and the window through Slint's test backend
+- [x] 8.5 Linux: runs (software and OpenGL renderers), measured. Android: an arm64 APK builds
+- [ ] 8.6 On a phone: install the APK and try it (keyboard, Tor start, back button) — needs the owner's phone
+- [ ] 8.7 Windows: not built or run yet
+- [ ] 8.8 QR by camera: not started (desktop and Android need different code; see work.md)
+
 ## Stage 6 — Release
 - [x] 6.1 PROTOCOL.md, README, technology.md, THIRD_PARTY.md
 - [x] 6.2 Packages: Enigma for Linux and Windows (Android later), Relay as an aarch64 binary and a .deb for Raspberry Pi OS — Relay .deb built and install-tested here; Enigma bundles come from release.yml (not yet run)

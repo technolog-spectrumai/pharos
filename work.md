@@ -367,3 +367,56 @@ device (30-day delete, "over my shoulder", screenshots); 11 protocol v2
   between `stop_listeners` and its task being dropped); the test now waits.
 - **Open:** the state's size (rotor writes its storage
   as a JSON array of numbers, about 3.6 bytes a byte).
+
+## Stage 8 — the Slint trial (the owner, 2026-12-21: "Now start the Slint migration")
+
+A trial beside the Tauri app, not instead of it: `enigma-slint/` is a new
+package with its own profile folder, so nothing of the Tauri Enigma changes.
+
+- **What it is.** `engine.rs` has no window in it: the vault (`protasius`,
+  same layout as the Tauri app: `pharos/state`, `pharos-img/…`,
+  `pharos-tor/`), the running `pharos-node`, one entry for every code
+  (`take_code`: pairing code, card, reply, Relay code), a picture read for its
+  QR code. `window.rs` connects it to `ui/app.slint`: Slint on the main
+  thread, the engine on tokio, results back through the event loop.
+- **Licence.** Slint 1.19 is offered under GPL-3.0-only, a royalty-free
+  licence (needs an "About Slint" notice) or a paid one. Pharos is AGPL-3.0;
+  GPL-3.0 and AGPL-3.0 code may be combined (section 13 of both), so we use
+  the GPL and owe no notice or fee.
+- **Measured on Linux (release build, virtual display).** The window is up
+  35–55 ms after start; 32 MB of memory at the gate and 36 MB unlocked with
+  the software renderer; the binary is 44 MB (arti, and Slint with its software and
+  OpenGL renderers). It needs no WebKitGTK and no GTK: `libxkbcommon-x11` and
+  fontconfig at run time. The same numbers for the Tauri app were not taken
+  here, so "faster" is not yet a measured claim.
+- **QR.** `pharos-qr` draws (moved from `relay/src/page.rs`; Relay's PNG is
+  unchanged) and reads (`rqrr`, behind the `read` feature so Relay does not
+  carry it). A screenshot of the trial's own pairing page reads back to the
+  code; a 3000×4000 picture is shrunk first; two codes in one picture are
+  refused. Saving and opening go through the system's file dialog (`rfd`),
+  which could not be exercised on the virtual display — the functions behind
+  it are tested.
+- **Tests.** Slint's test backend (`i-slint-backend-testing`, pinned: its
+  API is not declared stable) finds elements by their accessible names and
+  presses them, with no display. It needs element names compiled in, which
+  `build.rs` does for debug builds only. This replaces vitest and the
+  Playwright smoke run for the screens that move.
+- **Android.** `cargo apk build -p enigma-slint --lib` gives an arm64 APK.
+  Found on the way: JDK 21 needs Android build-tools 35 (34 fails in D8);
+  SQLite has to be compiled in (`rusqlite` with `bundled`, as in the Tauri
+  app). Not run: there is no phone or emulator here.
+- **Not done, and what it will cost.**
+  - *Camera.* Nothing in Slint. Desktop: a camera crate (`nokhwa`) feeding
+    frames to `pharos_qr::read_grey`. Android: the camera through JNI, or the
+    system's scanner by an intent. Two pieces of code, the Android one the
+    harder; "from a picture" works on both meanwhile once Android has a file
+    picker (also JNI).
+  - *Windows.* Not built.
+  - *The guards.* Wipe after wrong passphrases, panic code, idle lock,
+    notifications, EN/PL (Slint has `@tr` with bundled translations), the
+    Orbitron face, pictures in a conversation: Stage 9.
+- **Third-party notices.** `scripts/third_party.mjs` reads `cargo metadata`,
+  which resolves features for the whole workspace at once; with
+  `enigma-slint` in it, Relay's list gained the picture-reading crates
+  (622 → 638) although a `-p relay` build does not compile them. The lists
+  are now a superset, not exact.

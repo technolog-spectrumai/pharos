@@ -2808,6 +2808,7 @@ dependencies = [
  "pharos-tor",
  "protasius",
  "rfd",
+ "rusqlite",
  "slint",
  "slint-build",
  "tempfile",

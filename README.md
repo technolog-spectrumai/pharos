@@ -20,6 +20,7 @@ history, and cut down to this one purpose. (Until 2026-11-05 Vesper was called E
 | Path | What |
 |---|---|
 | [enigma/](enigma/) | The client. **Friends** (Pharos 1:1, the first tab) and **Groups** (Vesper's rooms) |
+| [enigma-slint/](enigma-slint/) | A trial of Enigma with a [Slint](https://slint.dev) window instead of a web view: [what it has and how to run it](enigma-slint/README.md) |
 | [relay/](relay/) | The optional server: [running it on a Raspberry Pi](relay/docs/raspberry-pi.md) |
 | `crates/pharos-wire` | Envelope, padding, frames |
 | `crates/pharos-seal` | A friendship's MLS group; labelled XChaCha20-Poly1305 boxes |
@@ -78,4 +79,4 @@ Releases (Enigma for Linux and Windows, Relay for arm64) are built by
 `.github/workflows/release.yml` on a `v*` tag. A run over the real Tor network
 is `.github/workflows/real-tor.yml` (by hand).
 
-Licence: AGPL-3.0. Third-party notices: [enigma/THIRD_PARTY.md](enigma/THIRD_PARTY.md), [relay/THIRD_PARTY.md](relay/THIRD_PARTY.md).
+Licence: AGPL-3.0. Third-party notices: [enigma/THIRD_PARTY.md](enigma/THIRD_PARTY.md), [relay/THIRD_PARTY.md](relay/THIRD_PARTY.md), [enigma-slint/THIRD_PARTY.md](enigma-slint/THIRD_PARTY.md).

@@ -1,0 +1,54 @@
+# Enigma on Slint — the trial
+
+The same Enigma engine (`pharos-node` over Tor, state sealed in a
+`protasius` vault) behind a window drawn by [Slint](https://slint.dev)
+instead of a web view. It is Stage 8 of [todo.md](../todo.md): a trial to
+decide whether Enigma moves to Slint. It keeps its own profile folder and
+does not touch the Tauri Enigma's.
+
+It has: set up or unlock, the friends list, one conversation, and "Add a
+friend" — your pairing code as a QR code (shown, saved as a PNG), a friend's
+code pasted or read from a picture (PNG, JPEG, WebP).
+
+It does not have yet: QR by camera, pictures in a conversation, the Relay
+settings, Polish, idle lock, the panic code, the wipe after wrong
+passphrases. Do not keep anything in it that matters.
+
+## Run
+
+```sh
+cargo run -p enigma-slint --release -- --demo     # no Tor: a friend "Ada" in the same process answers
+cargo run -p enigma-slint --release               # over Tor
+cargo run -p enigma-slint --release -- --data DIR # keep the profile in DIR
+```
+
+On Linux it needs `libxkbcommon-x11` and fontconfig at run time, nothing of
+GTK or WebKit.
+
+## Test
+
+```sh
+cargo test -p enigma-slint
+```
+
+No display is needed: the window tests use Slint's test backend.
+
+## Android
+
+With the Android SDK (platform 34, build-tools 35 for JDK 21), an NDK,
+`rustup target add aarch64-linux-android` and `cargo install cargo-apk`:
+
+```sh
+cd enigma-slint
+ANDROID_HOME=… ANDROID_NDK_ROOT=… cargo apk build --lib            # debug APK
+CARGO_APK_RELEASE_KEYSTORE=… CARGO_APK_RELEASE_KEYSTORE_PASSWORD=… \
+ANDROID_HOME=… ANDROID_NDK_ROOT=… cargo apk build --lib --release  # release APK
+```
+
+The APK installs beside Enigma27 under its own name ("Enigma27 Slint
+trial", `com.spectrumaipl.enigma.slinttrial`). On Android "From a picture…"
+and "Save as PNG…" do nothing yet.
+
+## Licence
+
+AGPL-3.0, like the rest of Pharos. Slint is used under GPL-3.0-only.
