@@ -18,7 +18,7 @@ crypto:
   # (crates/rotor: rotor_core, gervasius) — a mismatch fails the
   # build. Changing these strings does NOT change the algorithms; change the
   # crates and then update the declaration here.
-  mls_ciphersuite: MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519
+  mls_ciphersuite: MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519
   at_rest_aead: xchacha20-poly1305
   kdf:
     algorithm: argon2id

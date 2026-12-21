@@ -26,7 +26,13 @@ use serde_big_array::BigArray;
 pub const CARD_PREFIX: &str = "pharos-card:";
 pub const REPLY_PREFIX: &str = "pharos-reply:";
 pub const RELAY_PREFIX: &str = "pharos-relay:";
+pub const PAIR_PREFIX: &str = "pharos-pair:";
+/// The version of a Relay code.
 const VERSION: u8 = 1;
+/// The version of cards, replies and pairing codes. 2 since the post-quantum
+/// MLS suite (X-Wing): a version 1 card holds a key package this build cannot
+/// use, so it is refused by version, before anything is tried with it.
+pub const CARD_VERSION: u8 = 2;
 /// A card older than this is refused, so a photographed QR goes stale.
 pub const CARD_TTL_SECS: u64 = 7 * 24 * 3600;
 const MAX_NAME_CHARS: usize = 64;
@@ -40,6 +46,10 @@ pub enum IdError {
     Malformed(String),
     #[error("unsupported version {0}")]
     Version(u8),
+    #[error("this was made by an older Enigma (pairing version {0}); both sides need this version, then show a new code")]
+    OldVersion(u8),
+    #[error("this was made by a newer Enigma (pairing version {0}); update this one")]
+    NewVersion(u8),
     #[error("signature does not verify")]
     Signature,
     #[error("the card has expired")]
@@ -116,6 +126,14 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_card_version(v: u8) -> Result<()> {
+    match v {
+        CARD_VERSION => Ok(()),
+        v if v < CARD_VERSION => Err(IdError::OldVersion(v)),
+        v => Err(IdError::NewVersion(v)),
+    }
+}
+
 fn to_text(prefix: &str, bytes: &[u8]) -> String {
     format!("{prefix}{}", data_encoding::BASE32_NOPAD.encode(bytes))
 }
@@ -146,7 +164,7 @@ impl ContactCard {
     ) -> Result<Self> {
         check_name(name)?;
         let body = CardBody {
-            v: VERSION,
+            v: CARD_VERSION,
             name: name.trim().to_string(),
             device: key.public(),
             key_package,
@@ -175,9 +193,7 @@ impl ContactCard {
     }
 
     pub fn verify(&self, now_secs: u64) -> Result<()> {
-        if self.body.v != VERSION {
-            return Err(IdError::Version(self.body.v));
-        }
+        check_card_version(self.body.v)?;
         check_name(&self.body.name)?;
         let vk = VerifyingKey::from_bytes(&self.body.device).map_err(|_| IdError::Signature)?;
         vk.verify(&postcard::to_stdvec(&self.body).unwrap(), &Signature::from_bytes(&self.sig))
@@ -236,6 +252,50 @@ impl PairReply {
     pub fn from_text(text: &str, me: &Fingerprint, now_secs: u64) -> Result<Self> {
         Self::from_bytes(&from_text(REPLY_PREFIX, text)?, me, now_secs)
     }
+}
+
+/// What a pairing QR code carries. A card with a post-quantum key package is
+/// several times what a QR code holds, so the QR names only where to fetch the
+/// card: the device, and a secret from which both sides derive the onion the
+/// device hosts for pairing ([`pharos_rendezvous::pairing_onion`]). It is not
+/// signed: the card fetched there is, by `device`, and that is what is checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairCode {
+    pub v: u8,
+    pub device: [u8; 32],
+    pub secret: [u8; 16],
+}
+
+impl PairCode {
+    pub fn new(key: &DeviceKey, secret: [u8; 16]) -> Self {
+        PairCode { v: CARD_VERSION, device: key.public(), secret }
+    }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        fingerprint(&self.device)
+    }
+
+    /// The onion the code's owner hosts for pairing.
+    pub fn onion(&self) -> pharos_rendezvous::RendezvousKey {
+        pharos_rendezvous::pairing_onion(&self.secret, &self.device)
+    }
+
+    pub fn to_text(&self) -> String {
+        to_text(PAIR_PREFIX, &postcard::to_stdvec(self).unwrap())
+    }
+
+    pub fn from_text(text: &str) -> Result<Self> {
+        let bytes = from_text(PAIR_PREFIX, text)?;
+        let c: PairCode = postcard::from_bytes(&bytes).map_err(|e| IdError::Malformed(e.to_string()))?;
+        check_card_version(c.v)?;
+        Ok(c)
+    }
+}
+
+/// Whether `text` is a pairing code (and not a card), by its prefix, in any case.
+pub fn is_pair_code(text: &str) -> bool {
+    let t = text.trim_start();
+    t.get(..PAIR_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(PAIR_PREFIX))
 }
 
 /// A Relay, as its page shows it: the onion service's identity key and a name.
@@ -326,6 +386,36 @@ mod tests {
         let mut forged = r.clone();
         forged.sig = PairReply::new(&carol, card(&b, "Bob"), &ca, vec![9; 100]).sig;
         assert_eq!(PairReply::from_bytes(&forged.to_bytes(), &a.fingerprint(), NOW).unwrap_err(), IdError::Signature);
+    }
+
+    #[test]
+    fn cards_of_another_version_are_refused_by_name() {
+        let k = DeviceKey::generate();
+        for (v, want) in [(1, IdError::OldVersion(1)), (3, IdError::NewVersion(3))] {
+            let mut c = card(&k, "Alice");
+            c.body.v = v;
+            c.sig = k.sign(&postcard::to_stdvec(&c.body).unwrap());
+            assert_eq!(ContactCard::from_text(&c.to_text(), NOW).unwrap_err(), want);
+        }
+        assert!(IdError::OldVersion(1).to_string().contains("older Enigma"));
+    }
+
+    #[test]
+    fn pair_codes_are_short_and_round_trip() {
+        let k = DeviceKey::generate();
+        let c = PairCode::new(&k, [7; 16]);
+        let t = c.to_text();
+        assert!(t.starts_with(PAIR_PREFIX) && is_pair_code(&t));
+        // Short enough for a QR code a phone reads at arm's length.
+        assert!(t.len() <= 100, "{}", t.len());
+        assert_eq!(PairCode::from_text(&format!(" {}\n", t.to_uppercase())).unwrap(), c);
+        assert_eq!(c.fingerprint(), k.fingerprint());
+        assert_eq!(c.onion().onion_address(), pharos_rendezvous::pairing_onion(&[7; 16], &k.public()).onion_address());
+        // A card is not a pairing code, nor the reverse; other versions are named.
+        assert!(!is_pair_code(&card(&k, "Alice").to_text()));
+        assert_eq!(PairCode::from_text(&card(&k, "Alice").to_text()).unwrap_err(), IdError::Prefix(PAIR_PREFIX));
+        let old = PairCode { v: 1, ..c.clone() };
+        assert_eq!(PairCode::from_text(&old.to_text()).unwrap_err(), IdError::OldVersion(1));
     }
 
     #[test]

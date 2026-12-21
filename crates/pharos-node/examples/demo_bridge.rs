@@ -60,9 +60,9 @@ async fn call(State(p): State<Peers>, Path((who, cmd)): Path<(String, String)>, 
                 n.set_relay(target.map(|t| t.onion)).await?;
                 me(n)
             }
-            "pharos_card" => json!(n.my_card()?),
+            "pharos_card" => json!({ "code": n.my_pair_code().await?, "text": n.my_card()? }),
             "pharos_scan" => {
-                let r = n.scan_card(&s("text")).await?;
+                let r = n.scan(&s("text")).await?;
                 json!({ "friend": hex(&r.friend), "name": r.name, "reply": r.reply })
             }
             "pharos_accept" => json!(hex(&n.accept_reply(&s("text"))?)),

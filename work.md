@@ -317,3 +317,33 @@ OS.
 - **PD10.** Device keys only for now; Heliodor identities later if wanted.
 - **PD11 (the owner).** Enigma works without Relay; Relay is an optional
   helper for offline delivery and for finding friends again.
+
+## Stage 11 — post-quantum (the owner, 2026-12-21: "Start with post quantum, slint later")
+
+The plan after Stage 6 (2026-12-21, from Vesper's later work): 7 remove
+Privacy HP; 8 a Slint trial; 9 Enigma on Slint, Friends; 10 privacy on the
+device (30-day delete, "over my shoulder", screenshots); 11 protocol v2
+(post-quantum, key rotation); 12 Groups in Rust with a signed authority log;
+13 release tooling. The owner chose to start with 11.
+
+- **The suite.** `rotor_core` is Vesper's (0.1.12 and later): X-Wing through
+  `openmls_libcrux_crypto`. Measured before and after: key package 279 →
+  2,649 bytes, welcome 785 → 5,429, card text 712 → 4,504 characters, reply
+  1,698 → 9,129, a friendship's saved MLS state 27 → 90 kB. A sealed message
+  is the same (658 bytes in the 512 bucket, 2,194 in the 2,048 one).
+- **The QR problem.** A QR code holds at most 4,296 characters, and a phone
+  reads far fewer comfortably. Splitting would take about four codes for a
+  card and eight for a reply. So the QR is now a pairing code (device key and
+  a 16-byte secret, 92 characters) and the card and reply cross an onion
+  derived from it, hosted by the code's owner. One scan, no second QR. The
+  cost: both must be online, with Tor up, to pair by QR; before, two phones
+  with no network could pair. The whole card as text still pairs people who
+  are not online together.
+- **Not measured:** how long a newly hosted pairing onion takes to become
+  reachable on the real Tor network. The scanner retries for two minutes;
+  `real_tor.rs` now pairs by code, and must be run by hand.
+- **Old friendships** are read from state formats 1 and 2 as "pair again"
+  (the owner's choice): history kept, nothing sent or hosted, replaced on the
+  next pairing with the same device.
+- **Open:** key rotation (11.6); the state's size (rotor writes its storage
+  as a JSON array of numbers, about 3.6 bytes a byte).

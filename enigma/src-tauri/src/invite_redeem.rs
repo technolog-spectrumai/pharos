@@ -70,7 +70,9 @@ use crate::invite_ticket::INVITE_ID_LEN;
 use crate::invites::{self, RedeemError};
 
 
-const REDEEM_VERSION: u8 = 1;
+/// 2 since the post-quantum X-Wing MLS suite: a 1 peer's Welcome or KeyPackage
+/// is of the old suite and rotor_core would refuse it anyway.
+const REDEEM_VERSION: u8 = 2;
 const CHALLENGE_LEN: usize = 32;
 
 

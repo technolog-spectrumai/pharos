@@ -4,7 +4,8 @@ A lighthouse in the dark: short messages between friends over Tor, end to end
 encrypted, with no company server in the middle.
 
 - **Enigma** — the client (Rust, Tauri 2): pair with a friend once, then
-  write to them. Messages travel over Tor onion services, sealed with MLS.
+  write to them. Messages travel over Tor onion services, sealed with MLS
+  under a post-quantum key exchange (X-Wing: ML-KEM-768 + X25519).
 - **Relay** — optional: Enigma works friend to friend without it. The always-on helper you run yourself, sized for a Raspberry
   Pi (Rust, axum, an onion service only): it keeps sealed messages for friends
   who are offline and a sealed directory of where to find people. It never
@@ -33,9 +34,11 @@ history, and cut down to this one purpose. (Until 2026-11-05 Vesper was called E
 
 ## How it works
 
-1. **Pair once.** Show your card as a QR code (or text); your friend scans it.
-   Their reply comes back as a second QR, or is left on your Relay. Compare
-   fingerprints. The two of you now share a secret no one else has.
+1. **Pair once.** Show your code as a QR; your friend scans it, and the two
+   Enigmas exchange keys over Tor (post-quantum keys are too large for a QR
+   code). Or send your whole card as text; the reply comes back as text, or is
+   left on your Relay. Compare fingerprints. The two of you now share a
+   secret no one else has.
 2. **Find each other.** From that secret, each of you derives an onion address
    that changes every week, and hosts it while Enigma runs. The other derives
    the same address and dials it. Nothing is published anywhere.

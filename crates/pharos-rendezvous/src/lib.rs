@@ -96,6 +96,21 @@ impl FriendshipSecret {
     }
 }
 
+/// The salt of the pairing derivation, apart from a friendship's ([`SALT`]).
+pub const PAIRING_SALT: &[u8] = b"pharos/pairing/v2";
+
+/// The onion a device hosts for pairing, from the secret in its pairing code:
+/// HKDF(secret, "onion" ‖ the device's public key). Whoever holds the code
+/// derives the same address and dials it; nobody else can find it. The key is
+/// no proof of who hosts it (the code's holder can derive it too): the card
+/// served there is signed by the device key the code names.
+pub fn pairing_onion(secret: &[u8; 16], host_device: &[u8; 32]) -> RendezvousKey {
+    let hk = Hkdf::<Sha256>::new(Some(PAIRING_SALT), secret);
+    let mut seed = [0u8; 32];
+    hk.expand(&[b"onion".as_slice(), host_device].concat(), &mut seed).expect("32 is a valid HKDF length");
+    RendezvousKey::from_seed(seed, 0)
+}
+
 pub fn week_of(unix_secs: u64) -> u64 {
     unix_secs / WEEK_SECS
 }
@@ -265,6 +280,17 @@ mod tests {
     }
 
     /// Pinned values: change only with a new SALT (a new protocol version).
+    #[test]
+    fn pairing_onions_are_per_secret_and_per_device() {
+        let k = pairing_onion(&[1; 16], &[2; 32]);
+        // Pinned: changes only with a new PAIRING_SALT.
+        assert_eq!(k.onion_address(), "yy2ki6i2nrg2oyum3aqdws6f3gsflqz5w64jpv3zhoo3axxqmfft64id.onion");
+        assert_eq!(k.onion_address(), pairing_onion(&[1; 16], &[2; 32]).onion_address());
+        assert_ne!(k.onion_address(), pairing_onion(&[3; 16], &[2; 32]).onion_address());
+        assert_ne!(k.onion_address(), pairing_onion(&[1; 16], &[4; 32]).onion_address());
+        assert_eq!(parse_onion(&k.onion_address()), Some(k.public_key()));
+    }
+
     #[test]
     fn test_vectors() {
         let s = secret();

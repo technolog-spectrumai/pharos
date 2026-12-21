@@ -456,16 +456,29 @@ All content encryption is **MLS (RFC 9420)** via OpenMLS, wrapped by `RotorSessi
 The single compiled ciphersuite (exported as `rotor_core::CIPHERSUITE`, declared and
 compile-asserted in `build_config.yaml`) is:
 
-**`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`** (RFC 9420 suite `0x0001`, 128-bit
-security), which implies:
+**`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`** (suite `0x004D`, post-quantum
+hybrid key exchange; before 2026-12-21 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`,
+`0x0001`), which implies:
 
 | Primitive | Algorithm | Backing crate |
 |---|---|---|
-| KEM (HPKE) | DHKEM(X25519, HKDF-SHA256) | `x25519-dalek`, `hpke-rs` |
-| AEAD | AES-128-GCM | `aes-gcm` |
-| KDF | HKDF-SHA256 | `hkdf` |
-| Hash | SHA-256 | `sha2` |
-| Signatures | Ed25519 | `ed25519-dalek` |
+| KEM (HPKE) | X-Wing (draft-06): ML-KEM-768 + X25519, SHA3-256 combiner | `openmls_libcrux_crypto`, `hpke-rs-libcrux` (libcrux, formally verified) |
+| AEAD | ChaCha20-Poly1305 | libcrux |
+| KDF | HKDF-SHA256 | libcrux |
+| Hash | SHA-256 | libcrux |
+| Signatures | Ed25519 (classical, **not** post-quantum) | libcrux |
+
+The crypto provider is `openmls_libcrux_crypto` (RustCrypto's provider has no X-Wing).
+Being a hybrid, the key exchange stays secure if either X25519 or ML-KEM-768 holds, so
+recorded traffic cannot be decrypted later by a quantum computer. Authentication
+(Ed25519) is not post-quantum: a future quantum attacker could forge, but only live.
+
+**Old material is refused, not mis-parsed.** `rotor_core` checks the suite of every
+KeyPackage, Welcome and loaded group against `CIPHERSUITE` and refuses others with
+`incompatible encryption: …`: a room made before the switch cannot be opened and is
+made anew. Invitation format `FORMAT_V` is `0x02` and the redeem frame version is 2 (an
+older invitation yields `INVITE_OLD`, "ask for a new one"). Friends (the first tab)
+keeps an old friendship as "pair again": PROTOCOL.md §2.
 
 - **Wire format:** `PURE_CIPHERTEXT_WIRE_FORMAT_POLICY` — both handshake and
   application messages are MLS `PrivateMessage` (ciphertext), minimizing in-band
@@ -1740,7 +1753,7 @@ Two kinds, because the honest claim differs:
 ### 18.1 The ticket
 
 ```
-base32-nopad-lowercase( TAG(0x4E) || FORMAT_V(0x01) || KIND || body )
+base32-nopad-lowercase( TAG(0x4E) || FORMAT_V(0x02) || KIND || body )
   KIND 0x50 'P' → body = seal_to(recipient_x25519, AAD, postcard(InviteBody))
   KIND 0x47 'G' → body = postcard(InviteBody)
   AAD = [TAG, FORMAT_V, KIND]        (so a sealed body cannot be relabelled)
@@ -3455,7 +3468,7 @@ Rows that mention local file locks or key rings describe code removed on
 
 | Area | Current algorithm or construction | Where used | Source of truth / notes |
 | --- | --- | --- | --- |
-| MLS group encryption | `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` via OpenMLS | Vesper room chat payloads, room metadata, membership changes, calendar cards, and feature signaling that rides the room channel | Declared in `apps/vesper/src-tauri/build_config.yaml`; asserted by `apps/vesper/src-tauri/build.rs` against `crates/rotor/rotor_core/src/lib.rs`. Rotor uses pure ciphertext wire format and ratchet-tree extension. |
+| MLS group encryption | `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` (X-Wing: ML-KEM-768 + X25519) via OpenMLS on libcrux | Vesper room chat payloads, room metadata, membership changes, calendar cards, and feature signaling that rides the room channel | Declared in `apps/vesper/src-tauri/build_config.yaml`; asserted by `apps/vesper/src-tauri/build.rs` against `crates/rotor/rotor_core/src/lib.rs`. Rotor uses pure ciphertext wire format and ratchet-tree extension. |
 | MLS credentials | OpenMLS `BasicCredential` with self-asserted device identity | MLS member identities and rosters | `crates/rotor/rotor_core/src/lib.rs`. This is not a PKI or verified identity binding. |
 | At-rest envelope | Passphrase -> Argon2id -> UKEK wraps random 32-byte DEK -> XChaCha20-Poly1305 for values | Vesper profile vault, MLS state, chat/p2p settings, invite records, DHT secrets, iroh/Tor keys, panic sidecars | `crates/rotor/gervasius/src/*`, `protasius/src/lib.rs`. Vault headers store version, KDF params, salt, and wrapped DEK. |
 | Password KDF | Argon2id v1.3, 32-byte output | New Vesper vaults, local file locks, key rings (and Morion's sealed files, through the same crate) | Configured in `build_config.yaml` as 64 MiB, t=3, p=4; validated by `build.rs`; implemented in `crates/rotor/gervasius/src/kdf.rs`. |
@@ -3584,7 +3597,7 @@ P2 documentation and test depth:
 Useful commands for keeping this document honest:
 
 ```bash
-rg -n "MLS_128_DHKEMX25519|xchacha20-poly1305|argon2id|ChaCha20Poly1305|blake3|Fernet|csp" \
+rg -n "MLS_256_XWING|xchacha20-poly1305|argon2id|ChaCha20Poly1305|blake3|Fernet|csp" \
   apps rutile/crates protasius packages
 
 cargo tree --manifest-path apps/vesper/src-tauri/Cargo.toml -i openmls --locked

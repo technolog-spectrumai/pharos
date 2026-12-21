@@ -42,6 +42,15 @@ Approved and built through Stage 6 (2026-11-05). Decisions (work.md): **D1** pai
 - [x] 5.2 Tests: unit, protocol vectors, Relay with an in-memory transport, Enigma vitest, and end-to-end runs over real Tor both with and without Relay
 - [x] 5.3 Hostile inputs: oversized and malformed frames, replay, token abuse, a full disk
 
+## Stage 11 — Protocol v2: post-quantum (2026-12-21; Stages 7–10 are in work.md)
+- [x] 11.1 The MLS suite is X-Wing (ML-KEM-768 + X25519), from Vesper's rotor_core; material of the old suite is refused by name
+- [x] 11.2 Sizes measured: a card 712 → 4,504 characters, a reply 1,698 → 9,129; messages and padding unchanged. Neither fits a QR code any more
+- [x] 11.3 Pairing version 2: the QR is a short code (92 characters); the card and the reply cross a one-time pairing onion; the whole card stays as text
+- [x] 11.4 Saved state format 3; a friendship from before is kept, marked "pair again", and replaced when the two pair again
+- [x] 11.5 Groups: invitation format 2 and redemption version 2, an older invitation says to ask for a new one
+- [ ] 11.6 Weekly key rotation per friendship (not started)
+- [ ] 11.7 A run over real Tor (`real-tor.yml`, by hand): pairing by code depends on how fast a new onion becomes reachable
+
 ## Stage 6 — Release
 - [x] 6.1 PROTOCOL.md, README, technology.md, THIRD_PARTY.md
 - [x] 6.2 Packages: Enigma for Linux and Windows (Android later), Relay as an aarch64 binary and a .deb for Raspberry Pi OS — Relay .deb built and install-tested here; Enigma bundles come from release.yml (not yet run)

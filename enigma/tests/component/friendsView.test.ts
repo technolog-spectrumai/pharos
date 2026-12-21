@@ -54,7 +54,7 @@ describe("Friends", () => {
   });
 
   it("pairs from a pasted card and shows the reply when there is no Relay", async () => {
-    replies.pharos_card = "pharos-card:MINE";
+    replies.pharos_card = { code: "pharos-pair:MINE", text: "pharos-card:MINE" };
     replies.pharos_scan = { friend: "b0", name: "Bob", reply: "pharos-reply:BACK" };
     const w = view();
     await flushPromises();
@@ -70,8 +70,37 @@ describe("Friends", () => {
     expect(w.find("[data-testid=friend-Bob]").exists()).toBe(true);
   });
 
+  it("shows the short code as the QR, and pairs from a scanned code with no reply to show", async () => {
+    replies.pharos_card = { code: "pharos-pair:MINE", text: "pharos-card:MINE" };
+    replies.pharos_scan = { friend: "b0", name: "Bob", reply: null };
+    const w = view();
+    await flushPromises();
+    await w.get("[data-testid=add-friend]").trigger("click");
+    await flushPromises();
+    // The QR holds the code; the whole card is only offered as text.
+    expect(w.get("oya-qr-code-stub").attributes("value")).toBe("pharos-pair:MINE");
+    expect(w.get("[data-testid=my-card-text]").html()).toContain("pharos-card:MINE");
+    replies.pharos_friends = [BOB];
+    await w.get("[data-testid=paste] input, [data-testid=paste]").setValue("PHAROS-PAIR:THEIRS");
+    await w.get("[data-testid=use-paste]").trigger("click");
+    await flushPromises();
+    expect(calls.find(([c]) => c === "pharos_scan")?.[1]).toEqual({ text: "PHAROS-PAIR:THEIRS" });
+    expect(w.get("[data-testid=pair-note]").text()).toBe(i18n.global.t("friends.paired", { name: "Bob" }));
+    expect(w.findAll("oya-qr-code-stub").length).toBe(1);
+  });
+
+  it("marks a friend from before post-quantum encryption and does not let you write to them", async () => {
+    replies.pharos_friends = [{ ...BOB, needs_pairing: true }];
+    const w = view();
+    await flushPromises();
+    expect(w.get("[data-testid=needs-pairing-Bob]").text()).toBe(i18n.global.t("friends.needsPairing"));
+    expect(w.get("[data-testid=pair-again]").text()).toContain("Bob");
+    await w.get("[data-testid=compose] textarea, [data-testid=compose]").setValue("hi Bob");
+    expect(w.get("[data-testid=send]").attributes("disabled")).toBeDefined();
+  });
+
   it("refuses text that is neither a card nor a reply", async () => {
-    replies.pharos_card = "pharos-card:MINE";
+    replies.pharos_card = { code: "pharos-pair:MINE", text: "pharos-card:MINE" };
     const w = view();
     await flushPromises();
     await w.get("[data-testid=add-friend]").trigger("click");
@@ -146,7 +175,7 @@ describe("Friends", () => {
   });
 
   it("says where a Relay code goes when it is pasted as a friend", async () => {
-    replies.pharos_card = "pharos-card:MINE";
+    replies.pharos_card = { code: "pharos-pair:MINE", text: "pharos-card:MINE" };
     const w = view();
     await flushPromises();
     await w.get("[data-testid=add-friend]").trigger("click");

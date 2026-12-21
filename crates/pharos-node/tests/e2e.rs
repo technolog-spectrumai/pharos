@@ -72,6 +72,110 @@ async fn pair_by_text(a: &Node<MemNet>, b: &Node<MemNet>) {
     a.accept_reply(&scanned.reply.expect("no Relay: the reply is shown")).unwrap();
 }
 
+/// The QR path: a short code, the card and the reply over the owner's pairing onion.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_by_code_fetches_the_card_over_the_pairing_onion() {
+    let (net, t) = (MemNet::default(), T::new());
+    let (alice, bob, carol) = (node(&net, &t, "Alice"), node(&net, &t, "Bob"), node(&net, &t, "Carol"));
+    for n in [&alice, &bob, &carol] {
+        n.set_pairing_patience(0);
+    }
+    let code = alice.my_pair_code().await.unwrap();
+    assert!(code.len() <= 100, "fits a small QR code: {}", code.len());
+    assert!(alice.my_card().unwrap().len() > 3000, "the whole card does not");
+    assert_eq!(alice.my_pair_code().await.unwrap(), code, "the same code until it is used");
+    alice.refresh_pairing().await.unwrap();
+    let onion = alice.debug_pairing_onion().unwrap();
+
+    // A QR reader may upper-case it.
+    let s = bob.scan(&code.to_uppercase()).await.unwrap();
+    assert_eq!((s.name.as_str(), s.reply), ("Alice", None));
+    assert_eq!(alice.friends()[0].name, "Bob");
+    assert_eq!(alice.friends()[0].fingerprint, bob.fingerprint_words());
+
+    // The friendship works.
+    alice.refresh_listeners().await.unwrap();
+    bob.send(&alice.fingerprint(), "hello").await.unwrap();
+    assert_eq!(alice.messages(&bob.fingerprint())[0].text, "hello");
+
+    // The code is spent: its onion is gone, and the next code is another one.
+    assert_eq!(alice.debug_pairing_onion(), None);
+    assert!(net.dial(&onion).await.is_err());
+    assert!(carol.scan(&code).await.unwrap_err().to_string().contains("does not answer"));
+    let next = alice.my_pair_code().await.unwrap();
+    assert_ne!(next, code);
+    alice.refresh_pairing().await.unwrap();
+    carol.scan(&next).await.unwrap();
+    assert_eq!(alice.friends().len(), 2);
+
+    // Scanning a friend's code again, or one's own, is refused before anything is dialled.
+    let again = alice.my_pair_code().await.unwrap();
+    assert!(bob.scan(&again).await.unwrap_err().to_string().contains("already a friend"));
+    assert!(alice.scan(&again).await.unwrap_err().to_string().contains("your own"));
+}
+
+/// A day later an unused code is dead.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unused_pairing_code_expires() {
+    let (net, t) = (MemNet::default(), T::new());
+    let (alice, bob) = (node(&net, &t, "Alice"), node(&net, &t, "Bob"));
+    bob.set_pairing_patience(0);
+    let code = alice.my_pair_code().await.unwrap();
+    alice.refresh_pairing().await.unwrap();
+    t.add(pharos_node::PAIR_CODE_TTL);
+    alice.refresh_listeners().await.unwrap();
+    assert_eq!(alice.debug_pairing_onion(), None);
+    assert!(bob.scan(&code).await.is_err());
+    assert!(bob.friends().is_empty());
+}
+
+/// Whoever photographed the code can host its onion too, but cannot sign the
+/// card as the device the code names; and a scanner the owner refuses keeps no friend.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_onion_is_no_proof_of_who_hosts_it() {
+    use pharos_wire::{read_frame, write_frame};
+    let (net, t) = (MemNet::default(), T::new());
+    let (alice, bob, mallory) = (node(&net, &t, "Alice"), node(&net, &t, "Bob"), node(&net, &t, "Mallory"));
+    bob.set_pairing_patience(0);
+    let code = alice.my_pair_code().await.unwrap();
+    alice.refresh_pairing().await.unwrap();
+    let onion = alice.debug_pairing_onion().unwrap();
+    alice.stop_listeners();
+
+    // Mallory hosts Alice's pairing onion and serves her own card.
+    let card = mallory.my_card().unwrap();
+    let card = pharos_id::ContactCard::from_text(&card, 1_790_000_000).unwrap();
+    let mut l = net.host("x", [0; 64], &onion).await.unwrap();
+    tokio::spawn(async move {
+        while let Some(mut io) = l.incoming.recv().await {
+            let _ = read_frame(&mut io).await;
+            let _ = write_frame(&mut io, &postcard::to_stdvec(&card).unwrap()).await;
+            let _ = read_frame(&mut io).await;
+        }
+    });
+    let err = bob.scan(&code).await.unwrap_err().to_string();
+    assert!(err.contains("not signed by the device"), "{err}");
+    assert!(bob.friends().is_empty() && mallory.friends().is_empty());
+
+    // Garbage in place of a hello, or of a reply, makes no friend and leaves no card pending.
+    let code = alice.my_pair_code().await.unwrap();
+    alice.refresh_pairing().await.unwrap();
+    let before = alice.snapshot().len();
+    let mut io = net.dial(&alice.debug_pairing_onion().unwrap()).await.unwrap();
+    write_frame(&mut io, b"hello?").await.unwrap();
+    assert!(read_frame(&mut io).await.is_err(), "no card for a stranger's hello");
+    let mut io = net.dial(&alice.debug_pairing_onion().unwrap()).await.unwrap();
+    write_frame(&mut io, b"pharos/pair/2").await.unwrap();
+    read_frame(&mut io).await.unwrap();
+    write_frame(&mut io, b"not a reply").await.unwrap();
+    assert!(read_frame(&mut io).await.is_err());
+    eventually(|| alice.snapshot().len() == before).await;
+    assert!(alice.friends().is_empty());
+    // The code still works for the friend it was shown to.
+    bob.scan(&code).await.unwrap();
+    assert_eq!(alice.friends()[0].name, "Bob");
+}
+
 fn status_of(n: &Node<MemNet>, friend: &[u8; 16], text: &str) -> Status {
     n.messages(friend).into_iter().find(|m| m.text == text).unwrap().status
 }

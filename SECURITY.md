@@ -9,7 +9,7 @@ friends who are offline and helps friends find each other again.
 
 | Asset | Protected by |
 |---|---|
-| Message contents | MLS (RFC 9420, Ferrozine's rotor), per friendship; padded to 512 / 2048 / 8192 bytes before encryption |
+| Message contents | MLS (RFC 9420, Ferrozine's rotor) with a post-quantum hybrid key exchange (X-Wing: ML-KEM-768 + X25519), per friendship; padded to 512 / 2048 / 8192 bytes before encryption |
 | Who talks to whom | Tor onion services on both ends; per-friendship rendezvous onions that change weekly; Relay sees random-looking ids |
 | Friendship secrets, device key, history | The vault (protasius: Argon2id passphrase, XChaCha20-Poly1305), locked on idle |
 | What Relay stores | End-to-end sealed by Enigma, then sealed again with Relay' master key; ids and tokens stored as keyed hashes |
@@ -69,6 +69,33 @@ a call: a card passed through an untrusted channel could be swapped, and
 signatures cannot tell you whose key it is. A reply left on Relay under the
 card's token is taken once.
 
+A card is too long for a QR code, so the QR is a **pairing code**: the device
+key and a 16-byte secret, from which both sides derive an onion the owner
+hosts while Enigma runs. The card and the reply cross that onion. Whoever
+sees the code (a photograph of the screen) can, until it is used or a day has
+passed: pair with you as themselves — you would see a friend you did not
+expect, and the fingerprints would not match — and tell that your Enigma is
+running, by dialling the onion. They can also host the onion themselves, but
+cannot sign a card as your device, and the scanner refuses any other. A used
+code is dead: the next one has a new secret and a new onion.
+
+## Post-quantum
+
+The MLS suite is `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`. Its key
+exchange holds while either X25519 or ML-KEM-768 does, so traffic recorded
+today is not opened later by a quantum computer. Three things are not
+post-quantum:
+
+- **Signatures** (Ed25519: device keys, cards, MLS leaves). A future quantum
+  attacker could forge them, but only in a live attack, not after the fact.
+- **Tor itself.** Onion addresses and circuits use classical keys, so who
+  talked to whom could be worked out later from recorded Tor traffic; what
+  was said could not.
+- **A friendship made before this suite.** It is kept with its history, marked
+  "pair again", and nothing is sent in it until both sides have paired again.
+  Rooms and invitations of the Groups tab from before it cannot be opened and
+  are made anew.
+
 ## Limits and known gaps
 
 - **Fetch timing.** Enigma fetches its mailboxes and retries its outbox every
@@ -81,6 +108,11 @@ card's token is taken once.
 - **No forward secrecy for the rendezvous derivation**: whoever learns a
   friendship secret can compute that friendship's past and future onions and
   mailbox ids (not past message keys, which MLS ratchets).
+- **No periodic key update.** A friendship's MLS epoch never moves after
+  pairing: messages have forward secrecy (the per-message ratchet), but a
+  device that was read once is not healed by a later key change.
+- **Saved state grew.** A friendship's MLS state is about 90 kB (27 kB under
+  the earlier suite), and the whole state is sealed and saved on every change.
 - **One device per identity.** No multi-device sync.
 - **Groups** (the second tab) is Vesper's room chat over a captain relay; its
   model is Vesper's (`enigma/technology.md`), not this document's.

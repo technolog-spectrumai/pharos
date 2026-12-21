@@ -31,7 +31,7 @@
 //! ## Wire format
 //!
 //! ```text
-//! base32-nopad-lowercase( TAG(0x4E) || FORMAT_V(0x01) || KIND || body )
+//! base32-nopad-lowercase( TAG(0x4E) || FORMAT_V(0x02) || KIND || body )
 //!
 //!   KIND = 0x50 'P' -> body = seal_to(recipient_x25519, AAD, postcard(InviteBody))
 //!   KIND = 0x47 'G' -> body = postcard(InviteBody)
@@ -61,7 +61,9 @@ use serde::{Deserialize, Serialize};
 pub const INVITE_TAG: u8 = 0x4E; // 'N'
 
 /// Outer format version. Readable without any key (see the module note).
-pub const FORMAT_V: u8 = 0x01;
+/// 0x02 since rooms run the post-quantum X-Wing MLS suite: a 0x01 invitation
+/// leads into a room no current build can open.
+pub const FORMAT_V: u8 = 0x02;
 
 const KIND_PERSONAL: u8 = 0x50; // 'P'
 const KIND_GENERAL: u8 = 0x47; // 'G'
@@ -194,6 +196,13 @@ pub fn decode(s: &str, my_ed25519_seed: Option<&[u8; 32]>) -> Result<DecodedInvi
     }
     if bytes[0] != INVITE_TAG {
         return Err(anyhow!("not an invitation"));
+    }
+    if bytes[1] < FORMAT_V {
+        // Made before the post-quantum switch: its room cannot be joined.
+        return Err(anyhow!(
+            "INVITE_OLD: this invitation was made by an older version of Enigma, before \
+             post-quantum encryption; ask for a new one"
+        ));
     }
     if bytes[1] != FORMAT_V {
         // The one case worth distinguishing: a newer format is not corruption,
@@ -394,6 +403,9 @@ mod tests {
         assert!(err.contains("INVITE_VERSION"), "got: {err}");
         // And peeking gives nothing rather than a wrong answer.
         assert_eq!(peek_kind(&base32(&raw)), None);
+        raw[1] = FORMAT_V - 1;
+        let err = decode(&base32(&raw), None).unwrap_err().to_string();
+        assert!(err.contains("INVITE_OLD"), "got: {err}");
     }
 
     #[test]

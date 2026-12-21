@@ -13,12 +13,48 @@ What two Enigma say to each other and to Relay. The reference is the code:
 
 ## 2. Pairing (D1)
 
+Pairing is version 2 since the post-quantum MLS suite (§4): a card carries an
+X-Wing key package, about 2.6 kB, and is about 4,500 characters as text; a
+reply, with its welcome, about 9,100. Neither fits a QR code (at most 4,296
+characters, far fewer for a code a phone reads comfortably), so the QR is a
+short **pairing code** and the card and reply travel over Tor. Cards, replies
+and codes of version 1 are refused by version ("made by an older Enigma").
+
+**Pairing code** (`pharos-pair:` + base32 of postcard; 92 characters):
+
+```
+PairCode { v: u8 = 2, device: [u8; 32], secret: [u8; 16] }
+```
+
+The code's owner hosts a **pairing onion** while Enigma runs: its ed25519
+seed is HKDF-SHA256(salt `pharos/pairing/v2`, IKM `secret`, info `onion` ‖
+`device`), 32 bytes. The scanner derives the same address and dials it,
+retrying for up to two minutes (a newly hosted onion takes a while to become
+reachable). On that stream, in frames (§4):
+
+| Frame | From | Contents |
+|---|---|---|
+| 1 | scanner | the bytes `pharos/pair/2` |
+| 2 | owner | postcard(`ContactCard`), made for this connection |
+| 3 | scanner | postcard(`PairReply`) |
+| 4 | owner | `0x01` (taken), or `0x00` ‖ a reason |
+
+The scanner checks the card's signature and that `card.body.device` is the
+code's `device`: the onion's key proves nothing, since anyone holding the
+code can derive it. It keeps the friend only after frame 4 says taken. A code
+is not signed and carries no time: it works until someone has paired with it
+or 24 hours have passed, then its onion is dropped and the next code has a
+new secret. The owner serves at most 4 pairing streams at once.
+
+The whole card and reply remain, as text, for pairing with someone who is not
+online at the same time.
+
 **Card** (`pharos-card:` + base32, no padding, case and whitespace ignored, of
 the postcard encoding of):
 
 ```
 ContactCard { body: CardBody, sig: [u8; 64] }
-CardBody { v: u8 = 1, name: String (1–64 chars), device: [u8; 32],
+CardBody { v: u8 = 2, name: String (1–64 chars), device: [u8; 32],
            key_package: Vec<u8> (MLS KeyPackage message), relay: Option<String> (onion),
            pairing_token: [u8; 16], issued_secs: u64 }
 ```
@@ -37,7 +73,8 @@ ReplyBody { card: ContactCard (the scanner's; key_package empty, token zero),
 `sig` is by `body.card.body.device` over postcard(`body`); `to_fingerprint`
 must be the receiver's. The scanner creates an MLS group, adds the card's key
 package, and sends the welcome. If the card names a Relay, the reply is
-`PUT /v1/pairing/{hex(pairing_token)}` there; otherwise it is shown.
+`PUT /v1/pairing/{hex(pairing_token)}` there; otherwise it is returned, to be
+sent back as text.
 
 **Friendship secret**: right after the group is formed, both take the MLS
 exporter secret with label `pharos/friendship/v1`, empty context, 32 bytes,
@@ -79,7 +116,14 @@ An image is WebP, JPEG or PNG (its first bytes must match its `mime`), at most
 **Padding**, before encryption: `len: u32 BE ‖ bytes ‖ zeros` to 512, 2048 or
 8192 bytes, or a multiple of 32768 beyond; non-zero padding is refused.
 
-**Sealing**: an MLS application message in the friendship's group (ciphersuite MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519, OpenMLS 0.7).
+**Sealing**: an MLS application message in the friendship's group, OpenMLS
+0.7 on the libcrux provider, ciphersuite
+`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` (`0x004D`): the key exchange
+is X-Wing (ML-KEM-768 + X25519), secure while either holds; ChaCha20-Poly1305;
+SHA-256; Ed25519 signatures (not post-quantum). Key packages, welcomes and
+saved groups of another suite are refused by name. A sealed message is the
+same size as under the earlier suite (`0x0001`); only key packages and
+welcomes grew (279 → 2,649 and 785 → 5,429 bytes).
 
 **Frames** on a stream: `len: u32 BE ‖ bytes`, at most 262144 bytes (room for a sealed image).
 

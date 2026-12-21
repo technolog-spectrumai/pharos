@@ -65,6 +65,8 @@ export function inviteErrorKey(raw: string): string {
       return "invite.errAdmitFailed";
     case "INVITE_VERSION":
       return "invite.errVersion";
+    case "INVITE_OLD":
+      return "invite.errOld";
     default:
       return "invite.errGeneric";
   }

@@ -1,11 +1,15 @@
 //! Enigma' engine, without the window (Stage 4). Everything a Pharos client
 //! does, over any [`Net`]: arti in the app, an in-process network in tests.
 //!
-//! - **Pairing (D1)**: [`Node::my_card`] shows a signed card; the friend
-//!   [`Node::scan_card`]s it, which starts the friendship's MLS group and
-//!   gives a reply — left on our Relay if the card names one, otherwise
-//!   shown for us to [`Node::accept_reply`]. [`Node::poll_pairings`] picks
-//!   replies up from Relay.
+//! - **Pairing (D1)**: a card with a post-quantum key package is too long for
+//!   a QR code, so the QR is a short [`Node::my_pair_code`]: it names this
+//!   device and a secret, from which both sides derive an onion we host for
+//!   pairing. The friend [`Node::scan`]s it, dials that onion, is given a
+//!   fresh signed card, and answers on the same connection. As text, with
+//!   nobody online at once: [`Node::my_card`] is the whole card; the friend's
+//!   [`Node::scan_card`] gives a reply — left on our Relay if the card names
+//!   one, otherwise shown for us to [`Node::accept_reply`];
+//!   [`Node::poll_pairings`] picks replies up from Relay.
 //! - **Direct (D2)**: per friend we host this week's rendezvous onion
 //!   ([`Node::refresh_listeners`]) and dial theirs ([`Node::deliver`]). Each
 //!   message is one frame (MLS ciphertext of a padded envelope); the receiver
@@ -26,13 +30,14 @@ pub mod relay;
 
 use anyhow::{anyhow, bail, Result};
 use net::{BoxIo, Listener, Net};
-use pharos_id::{ContactCard, DeviceKey, PairReply};
+use pharos_id::{ContactCard, DeviceKey, PairCode, PairReply};
 use pharos_rendezvous::{week_of, Fingerprint, FriendshipSecret};
 use pharos_seal::{open_labelled, seal_labelled, Friendship, Opened};
 use pharos_wire::{read_frame, write_frame, Body, Envelope, MsgId};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -45,6 +50,20 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const HISTORY_CAP: usize = 500;
 /// A shown card that nobody answered is forgotten after this.
 const PENDING_TTL: u64 = pharos_id::CARD_TTL_SECS;
+/// A pairing code nobody used stops working after this (its onion is dropped).
+pub const PAIR_CODE_TTL: u64 = 24 * 3600;
+/// The first frame on a pairing onion: "give me your card".
+const PAIR_HELLO: &[u8] = b"pharos/pair/2";
+/// How long the code's owner waits for the scanner's reply to its card.
+const PAIR_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Pairing connections served at once; a code's holder cannot open more.
+const PAIR_CONNS: usize = 4;
+/// How long a scanner keeps dialling a pairing onion: a newly hosted onion
+/// takes a while to become reachable over Tor.
+const PAIR_PATIENCE_SECS: u64 = 120;
+const PAIR_RETRY: Duration = Duration::from_secs(5);
+/// What a friend from before the post-quantum suite answers to everything.
+const STALE: &str = "pair again with this friend: the friendship was made by an older Enigma, before post-quantum encryption";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -100,9 +119,71 @@ impl Blobs for MemBlobs {
     }
 }
 
+/// The saved state of formats 1 and 2 (before the post-quantum suite): the
+/// friends and what was said are kept; their MLS groups are of the old suite
+/// and cannot be opened, so each friend is marked to be paired again.
+mod v2 {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    pub struct Friend {
+        pub fp: Fingerprint,
+        pub name: String,
+        pub device: [u8; 32],
+        pub secret: [u8; 32],
+        pub mls: Vec<u8>,
+        pub relay: Option<String>,
+        pub added_secs: u64,
+        pub last_seen_secs: Option<u64>,
+        pub cursor: i64,
+        pub acks: Vec<MsgId>,
+    }
+    #[derive(Serialize, Deserialize)]
+    pub struct State {
+        pub device: [u8; 32],
+        pub name: String,
+        pub relay: Option<String>,
+        pub previous_relay: Vec<String>,
+        pub friends: Vec<Friend>,
+        pub messages: Vec<Message>,
+        pub pending: Vec<Pending>,
+    }
+    impl State {
+        pub fn upgrade(self) -> super::State {
+            super::State {
+                device: self.device,
+                name: self.name,
+                relay: self.relay,
+                previous_relay: self.previous_relay,
+                friends: self
+                    .friends
+                    .into_iter()
+                    .map(|f| super::Friend {
+                        fp: f.fp,
+                        name: f.name,
+                        device: f.device,
+                        secret: f.secret,
+                        mls: vec![],
+                        relay: f.relay,
+                        added_secs: f.added_secs,
+                        last_seen_secs: f.last_seen_secs,
+                        cursor: 0,
+                        acks: vec![],
+                        stale: true,
+                    })
+                    .collect(),
+                messages: self.messages,
+                // Cards shown before the upgrade carry old key packages.
+                pending: vec![],
+                pairing: None,
+            }
+        }
+    }
+}
+
 /// The saved state before images (format 1, no marker): read and moved on.
 mod v1 {
     use super::*;
+    use v2::Friend;
     #[derive(Serialize, Deserialize)]
     pub struct Message {
         pub id: MsgId,
@@ -125,6 +206,7 @@ mod v1 {
 
 /// Marks the saved state's format; format 1 had none.
 const STATE_V2: &[u8; 4] = b"PHS2";
+const STATE_V3: &[u8; 4] = b"PHS3";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Friend {
@@ -141,6 +223,9 @@ pub struct Friend {
     cursor: i64,
     /// Acknowledgements we owe them.
     acks: Vec<MsgId>,
+    /// From before the post-quantum suite: kept with its history, but nothing
+    /// is sent or opened until the two pair again.
+    stale: bool,
 }
 
 impl Friend {
@@ -167,6 +252,14 @@ pub struct State {
     friends: Vec<Friend>,
     messages: Vec<Message>,
     pending: Vec<Pending>,
+    /// The pairing code in use, if one was shown and not yet used or expired.
+    pairing: Option<PairingSeed>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PairingSeed {
+    secret: [u8; 16],
+    created_secs: u64,
 }
 
 impl State {
@@ -179,15 +272,19 @@ impl State {
             friends: vec![],
             messages: vec![],
             pending: vec![],
+            pairing: None,
         }
     }
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        if let Some(rest) = b.strip_prefix(STATE_V2.as_slice()) {
+        if let Some(rest) = b.strip_prefix(STATE_V3.as_slice()) {
             return Ok(postcard::from_bytes(rest)?);
+        }
+        if let Some(rest) = b.strip_prefix(STATE_V2.as_slice()) {
+            return Ok(postcard::from_bytes::<v2::State>(rest)?.upgrade());
         }
         // Format 1: the same, without images.
         let o: v1::State = postcard::from_bytes(b)?;
-        Ok(State {
+        Ok(v2::State {
             device: o.device,
             name: o.name,
             relay: o.relay,
@@ -199,10 +296,11 @@ impl State {
                 .map(|m| Message { id: m.id, friend: m.friend, text: m.text, sent_ms: m.sent_ms, status: m.status, image: None })
                 .collect(),
             pending: o.pending,
-        })
+        }
+        .upgrade())
     }
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = STATE_V2.to_vec();
+        let mut out = STATE_V3.to_vec();
         out.extend(postcard::to_stdvec(self).expect("state encodes"));
         out
     }
@@ -214,6 +312,33 @@ impl State {
     }
     fn friend_mut(&mut self, fp: &Fingerprint) -> Result<&mut Friend> {
         self.friends.iter_mut().find(|f| &f.fp == fp).ok_or_else(|| anyhow!("no such friend"))
+    }
+    /// A friend we can write to: there, and not waiting to be paired again.
+    fn live_friend_mut(&mut self, fp: &Fingerprint) -> Result<&mut Friend> {
+        let f = self.friend_mut(fp)?;
+        if f.stale {
+            bail!(STALE);
+        }
+        Ok(f)
+    }
+    /// Refuse a pairing with ourselves or with a friend we already have. A
+    /// friend waiting to be paired again is what pairing is for.
+    fn check_new(&self, fp: &Fingerprint, name: &str) -> Result<()> {
+        if fp == &self.me() {
+            bail!("this is your own card");
+        }
+        if self.friends.iter().any(|f| &f.fp == fp && !f.stale) {
+            bail!("{name} is already a friend");
+        }
+        Ok(())
+    }
+    /// Add a friend, in place of the entry waiting to be paired again if there
+    /// is one (what was said stays: messages are kept by fingerprint).
+    fn put_friend(&mut self, f: Friend) {
+        match self.friends.iter_mut().find(|x| x.fp == f.fp) {
+            Some(old) => *old = Friend { added_secs: old.added_secs, ..f },
+            None => self.friends.push(f),
+        }
     }
 }
 
@@ -244,6 +369,8 @@ pub struct FriendView {
     pub fingerprint: String,
     pub relay: Option<String>,
     pub last_seen_secs: Option<u64>,
+    /// From before the post-quantum suite: pair again to write to them.
+    pub needs_pairing: bool,
 }
 
 pub struct Node<N: Net> {
@@ -263,6 +390,13 @@ struct Inner<N> {
     events: mpsc::UnboundedSender<Event>,
     clock: Clock,
     hosts: Mutex<HashMap<Fingerprint, Hosted>>,
+    /// The pairing onion we host, by its code's secret.
+    pairing: Mutex<Option<([u8; 16], AbortOnDrop)>>,
+    pair_conns: Arc<tokio::sync::Semaphore>,
+    /// One [`Node::refresh_pairing`] at a time: two hosting the same onion
+    /// would each take the other's down.
+    pair_refresh: tokio::sync::Mutex<()>,
+    pair_patience_secs: AtomicU64,
 }
 
 struct Hosted {
@@ -342,7 +476,18 @@ impl<N: Net> Node<N> {
 
     pub fn with_blobs(state: State, net: N, clock: Clock, blobs: Arc<dyn Blobs>) -> (Self, mpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let inner = Inner { net, blobs, st: Mutex::new(state), events: tx, clock, hosts: Mutex::default() };
+        let inner = Inner {
+            net,
+            blobs,
+            st: Mutex::new(state),
+            events: tx,
+            clock,
+            hosts: Mutex::default(),
+            pairing: Mutex::default(),
+            pair_conns: Arc::new(tokio::sync::Semaphore::new(PAIR_CONNS)),
+            pair_refresh: tokio::sync::Mutex::new(()),
+            pair_patience_secs: AtomicU64::new(PAIR_PATIENCE_SECS),
+        };
         (Node { inner: Arc::new(inner) }, rx)
     }
 
@@ -395,6 +540,7 @@ impl<N: Net> Node<N> {
                 fingerprint: pharos_id::fingerprint_words(&f.fp),
                 relay: f.relay.clone(),
                 last_seen_secs: f.last_seen_secs,
+                needs_pairing: f.stale,
             })
             .collect()
     }
@@ -437,9 +583,15 @@ impl<N: Net> Node<N> {
 
     // ── pairing (D1) ──────────────────────────────────────────────────────────
 
-    /// A fresh card to show. Each card carries its own MLS key package and
-    /// one-time token; an unanswered card is forgotten after a week.
+    /// A fresh card, whole, as text: for a friend who is not here (it is far
+    /// too long for a QR code; that is [`Node::my_pair_code`]). Each card
+    /// carries its own MLS key package and one-time token; an unanswered card
+    /// is forgotten after a week.
     pub fn my_card(&self) -> Result<String> {
+        Ok(self.fresh_card()?.to_text())
+    }
+
+    fn fresh_card(&self) -> Result<ContactCard> {
         let now = self.now();
         let mut st = self.st();
         let key = st.key();
@@ -451,50 +603,214 @@ impl<N: Net> Node<N> {
         st.pending.push(Pending { token, mls: f.export_state()?, created_secs: now });
         drop(st);
         self.changed();
-        Ok(card.to_text())
+        Ok(card)
     }
 
-    /// Scan a friend's card: start the friendship and answer it.
-    pub async fn scan_card(&self, text: &str) -> Result<Scanned> {
+    /// The code to show as a QR: short, and good until someone pairs with it
+    /// or a day passes. It works while this Enigma runs: we start hosting
+    /// its onion now, and a scanner keeps dialling while Tor announces it.
+    pub async fn my_pair_code(&self) -> Result<String> {
         let now = self.now();
-        let card = ContactCard::from_text(text, now)?;
-        let (reply, fp, name) = {
+        let code = {
             let mut st = self.st();
-            let fp = card.fingerprint();
-            if fp == st.me() {
-                bail!("this is your own card");
+            if st.pairing.as_ref().is_none_or(|p| now.saturating_sub(p.created_secs) >= PAIR_CODE_TTL) {
+                st.pairing = Some(PairingSeed { secret: random(), created_secs: now });
             }
-            if st.friends.iter().any(|f| f.fp == fp) {
-                bail!("{} is already a friend", card.body.name);
-            }
-            let key = st.key();
-            let mut f = Friendship::new(MLS_GROUP, &key.mls_identity())?;
-            let welcome = f.start(&card.body.key_package)?;
-            let secret = *f.friendship_secret()?.as_bytes();
-            st.friends.push(Friend {
-                fp,
-                name: card.body.name.clone(),
-                device: card.body.device,
-                secret,
-                mls: f.export_state()?,
-                relay: card.body.relay.clone(),
-                added_secs: now,
-                last_seen_secs: None,
-                cursor: 0,
-                acks: vec![],
-            });
-            let mine = ContactCard::new(&key, &st.name, vec![], st.relay.clone(), [0; 16], now)?;
-            (PairReply::new(&key, mine, &card, welcome), fp, card.body.name.clone())
+            PairCode::new(&st.key(), st.pairing.as_ref().unwrap().secret)
         };
         self.changed();
-        self.emit(Event::FriendAdded { fp, name: name.clone() });
-        let mut shown = Some(reply.to_text());
-        if let Some(p) = &card.body.relay {
-            if relay::put_pairing(&self.inner.net, p, &card.body.pairing_token, reply.to_bytes()).await.is_ok() {
-                shown = None;
+        let me = self.clone();
+        tokio::spawn(async move {
+            let _ = me.refresh_pairing().await;
+        });
+        Ok(code.to_text())
+    }
+
+    /// Host the pairing onion of the code in use; drop it once the code has
+    /// been used or has expired.
+    pub async fn refresh_pairing(&self) -> Result<()> {
+        let _one = self.inner.pair_refresh.lock().await;
+        let now = self.now();
+        let (seed, device) = {
+            let mut st = self.st();
+            if st.pairing.as_ref().is_some_and(|p| now.saturating_sub(p.created_secs) >= PAIR_CODE_TTL) {
+                st.pairing = None;
+            }
+            (st.pairing.as_ref().map(|p| p.secret), st.key().public())
+        };
+        let Some(secret) = seed else {
+            *self.inner.pairing.lock().unwrap() = None;
+            return Ok(());
+        };
+        if self.inner.pairing.lock().unwrap().as_ref().is_some_and(|(s, _)| s == &secret) {
+            return Ok(());
+        }
+        let key = pharos_rendezvous::pairing_onion(&secret, &device);
+        let nick = format!("pair{}", &hex(&key.public_key())[..12]);
+        let listener = self.inner.net.host(&nick, key.expanded_secret(), &key.onion_address()).await?;
+        let task = tokio::spawn(self.clone().serve_pairing(listener));
+        *self.inner.pairing.lock().unwrap() = Some((secret, AbortOnDrop(task)));
+        Ok(())
+    }
+
+    /// The pairing onion this node hosts right now (tests and diagnostics).
+    pub fn debug_pairing_onion(&self) -> Option<String> {
+        let st = self.st();
+        st.pairing.as_ref().map(|p| pharos_rendezvous::pairing_onion(&p.secret, &st.key().public()).onion_address())
+    }
+
+    /// How long [`Node::scan`] keeps dialling a pairing onion (tests shorten it).
+    pub fn set_pairing_patience(&self, secs: u64) {
+        self.inner.pair_patience_secs.store(secs, Ordering::Relaxed);
+    }
+
+    async fn serve_pairing(self, mut l: Listener) {
+        let _guard = l.guard;
+        while let Some(io) = l.incoming.recv().await {
+            // Whoever holds the code may connect; no more than a few at once.
+            let Ok(permit) = self.inner.pair_conns.clone().try_acquire_owned() else { continue };
+            let me = self.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = me.pair_conn(io).await;
+            });
+        }
+    }
+
+    /// One scanner on the pairing onion: hello, our fresh card, its reply, our verdict.
+    async fn pair_conn(&self, mut io: BoxIo) -> Result<()> {
+        let hello = tokio::time::timeout(IDLE_TIMEOUT, read_frame(&mut io)).await??;
+        if hello != PAIR_HELLO {
+            bail!("not a pairing");
+        }
+        let card = self.fresh_card()?;
+        let token = card.body.pairing_token;
+        let done = async {
+            write_frame(&mut io, &postcard::to_stdvec(&card)?).await?;
+            let bytes = tokio::time::timeout(PAIR_REPLY_TIMEOUT, read_frame(&mut io)).await??;
+            let reply = PairReply::from_bytes(&bytes, &self.fingerprint(), self.now())?;
+            anyhow::Ok(self.accept(reply))
+        }
+        .await;
+        let verdict = match done {
+            Ok(v) => v,
+            Err(e) => {
+                // Nobody answered this card: forget it.
+                self.st().pending.retain(|p| p.token != token);
+                self.changed();
+                return Err(e);
+            }
+        };
+        match &verdict {
+            Ok(_) => {
+                // The code is spent: the next one names another onion.
+                self.st().pairing = None;
+                self.changed();
+                write_frame(&mut io, &[1]).await?;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut io).await;
+                *self.inner.pairing.lock().unwrap() = None;
+            }
+            Err(e) => {
+                self.st().pending.retain(|p| p.token != token);
+                let mut no = vec![0u8];
+                no.extend(e.to_string().bytes().take(200));
+                write_frame(&mut io, &no).await?;
             }
         }
-        Ok(Scanned { friend: fp, name, reply: shown })
+        verdict.map(|_| ())
+    }
+
+    /// Scan or paste what a friend showed: a pairing code (the QR) or a whole card (text).
+    pub async fn scan(&self, text: &str) -> Result<Scanned> {
+        if pharos_id::is_pair_code(text) {
+            self.scan_code(text).await
+        } else {
+            self.scan_card(text).await
+        }
+    }
+
+    /// A pairing code: fetch the card from its owner's pairing onion, answer
+    /// it there, and keep the friend once the owner has taken the answer.
+    async fn scan_code(&self, text: &str) -> Result<Scanned> {
+        let code = PairCode::from_text(text)?;
+        self.st().check_new(&code.fingerprint(), "this")?;
+        let onion = code.onion().onion_address();
+        let patience = Duration::from_secs(self.inner.pair_patience_secs.load(Ordering::Relaxed));
+        let started = tokio::time::Instant::now();
+        let mut io = loop {
+            match self.inner.net.dial(&onion).await {
+                Ok(io) => break io,
+                Err(_) if started.elapsed() + PAIR_RETRY < patience => tokio::time::sleep(PAIR_RETRY).await,
+                Err(_) => bail!(
+                    "your friend's Enigma does not answer: it must be open and connected, showing this code; a new code can take a minute or two to become reachable"
+                ),
+            }
+        };
+        write_frame(&mut io, PAIR_HELLO).await?;
+        let bytes = tokio::time::timeout(ACK_TIMEOUT, read_frame(&mut io)).await.map_err(|_| anyhow!("no card came"))??;
+        let card: ContactCard = postcard::from_bytes(&bytes).map_err(|e| anyhow!("malformed card: {e}"))?;
+        card.verify(self.now())?;
+        // The onion's key is no proof (the code derives it); the signature is.
+        if card.body.device != code.device {
+            bail!("the card that came is not signed by the device this code names");
+        }
+        let (friend, reply) = self.answer(&card)?;
+        write_frame(&mut io, &reply.to_bytes()).await?;
+        let verdict = tokio::time::timeout(PAIR_REPLY_TIMEOUT, read_frame(&mut io)).await.map_err(|_| anyhow!("your friend's Enigma did not confirm; scan the code again"))??;
+        if verdict.first() != Some(&1) {
+            bail!("your friend's Enigma refused: {}", String::from_utf8_lossy(verdict.get(1..).unwrap_or_default()));
+        }
+        Ok(self.keep(friend, None))
+    }
+
+    /// Our side of the friendship a card starts, and the reply to it. Nothing is kept yet.
+    fn answer(&self, card: &ContactCard) -> Result<(Friend, PairReply)> {
+        let now = self.now();
+        let st = self.st();
+        let fp = card.fingerprint();
+        st.check_new(&fp, &card.body.name)?;
+        let key = st.key();
+        let mut f = Friendship::new(MLS_GROUP, &key.mls_identity())?;
+        let welcome = f.start(&card.body.key_package)?;
+        let friend = Friend {
+            fp,
+            name: card.body.name.clone(),
+            device: card.body.device,
+            secret: *f.friendship_secret()?.as_bytes(),
+            mls: f.export_state()?,
+            relay: card.body.relay.clone(),
+            added_secs: now,
+            last_seen_secs: None,
+            cursor: 0,
+            acks: vec![],
+            stale: false,
+        };
+        let mine = ContactCard::new(&key, &st.name, vec![], st.relay.clone(), [0; 16], now)?;
+        Ok((friend, PairReply::new(&key, mine, card, welcome)))
+    }
+
+    fn keep(&self, friend: Friend, reply: Option<String>) -> Scanned {
+        let (fp, name) = (friend.fp, friend.name.clone());
+        self.st().put_friend(friend);
+        self.inner.hosts.lock().unwrap().remove(&fp);
+        self.changed();
+        self.emit(Event::FriendAdded { fp, name: name.clone() });
+        Scanned { friend: fp, name, reply }
+    }
+
+    /// A whole card (text): start the friendship and answer it. The reply is
+    /// left on the card's Relay if it names one, otherwise returned to be
+    /// sent back as text (it does not fit a QR code).
+    pub async fn scan_card(&self, text: &str) -> Result<Scanned> {
+        let card = ContactCard::from_text(text, self.now())?;
+        let (friend, reply) = self.answer(&card)?;
+        let mut scanned = self.keep(friend, Some(reply.to_text()));
+        if let Some(p) = &card.body.relay {
+            if relay::put_pairing(&self.inner.net, p, &card.body.pairing_token, reply.to_bytes()).await.is_ok() {
+                scanned.reply = None;
+            }
+        }
+        Ok(scanned)
     }
 
     /// Take a friend's reply to one of our cards (typed or scanned).
@@ -509,9 +825,7 @@ impl<N: Net> Node<N> {
         let card = &r.body.card;
         let fp = card.fingerprint();
         let mut st = self.st();
-        if st.friends.iter().any(|f| f.fp == fp) {
-            bail!("{} is already a friend", card.body.name);
-        }
+        st.check_new(&fp, &card.body.name)?;
         // The welcome opens only for the key package it was made for.
         let mut found = None;
         for (i, p) in st.pending.iter().enumerate() {
@@ -523,7 +837,7 @@ impl<N: Net> Node<N> {
         }
         let (i, f) = found.ok_or_else(|| anyhow!("this reply answers none of the cards you showed"))?;
         st.pending.remove(i);
-        st.friends.push(Friend {
+        st.put_friend(Friend {
             fp,
             name: card.body.name.clone(),
             device: card.body.device,
@@ -534,9 +848,11 @@ impl<N: Net> Node<N> {
             last_seen_secs: None,
             cursor: 0,
             acks: vec![],
+            stale: false,
         });
         let name = card.body.name.clone();
         drop(st);
+        self.inner.hosts.lock().unwrap().remove(&fp);
         self.changed();
         self.emit(Event::FriendAdded { fp, name });
         Ok(fp)
@@ -576,7 +892,7 @@ impl<N: Net> Node<N> {
         let msg = Message { id, friend: *friend, text: t, sent_ms: env.sent_ms, status: Status::Queued, image: None };
         {
             let mut st = self.st();
-            st.friend_mut(friend)?;
+            st.live_friend_mut(friend)?;
             push_capped(&mut st.messages, msg.clone(), &*self.inner.blobs);
         }
         self.changed();
@@ -600,7 +916,7 @@ impl<N: Net> Node<N> {
         };
         {
             let mut st = self.st();
-            st.friend_mut(friend)?;
+            st.live_friend_mut(friend)?;
             self.inner.blobs.put(&id, &data);
             push_capped(&mut st.messages, msg.clone(), &*self.inner.blobs);
         }
@@ -653,7 +969,7 @@ impl<N: Net> Node<N> {
     /// Seal one envelope for `friend`, saving the advanced MLS state.
     fn seal(&self, friend: &Fingerprint, env: &Envelope) -> Result<Vec<u8>> {
         let mut st = self.st();
-        let fr = st.friend_mut(friend)?;
+        let fr = st.live_friend_mut(friend)?;
         let mut f = Friendship::import_state(&fr.mls)?;
         let ct = f.seal(env)?;
         fr.mls = f.export_state()?;
@@ -663,7 +979,7 @@ impl<N: Net> Node<N> {
     fn open(&self, friend: &Fingerprint, ct: &[u8]) -> Result<Opened> {
         let mut st = self.st();
         let now = (self.inner.clock)();
-        let fr = st.friend_mut(friend)?;
+        let fr = st.live_friend_mut(friend)?;
         let mut f = Friendship::import_state(&fr.mls)?;
         let o = f.open(ct)?;
         fr.mls = f.export_state()?;
@@ -714,6 +1030,9 @@ impl<N: Net> Node<N> {
         let (queued, acks, candidates, their_relay) = {
             let st = self.st();
             let fr = st.friends.iter().find(|f| &f.fp == friend).ok_or_else(|| anyhow!("no such friend"))?;
+            if fr.stale {
+                bail!(STALE);
+            }
             let queued: Vec<Message> =
                 st.messages.iter().filter(|m| &m.friend == friend && m.status == Status::Queued).cloned().collect();
             (queued, fr.acks.clone(), fr.secret().dial_candidates(friend, self.now()), fr.relay.clone())
@@ -784,7 +1103,9 @@ impl<N: Net> Node<N> {
     pub async fn refresh_listeners(&self) -> Result<()> {
         let week = week_of(self.now());
         let me = self.fingerprint();
-        let friends: Vec<(Fingerprint, FriendshipSecret)> = self.st().friends.iter().map(|f| (f.fp, f.secret())).collect();
+        let _ = self.refresh_pairing().await;
+        let friends: Vec<(Fingerprint, FriendshipSecret)> =
+            self.st().friends.iter().filter(|f| !f.stale).map(|f| (f.fp, f.secret())).collect();
         for (fp, secret) in friends {
             if self.inner.hosts.lock().unwrap().get(&fp).is_some_and(|h| h.week == week) {
                 continue;
@@ -802,12 +1123,13 @@ impl<N: Net> Node<N> {
     pub fn debug_rendezvous_onions(&self) -> Vec<String> {
         let me = self.fingerprint();
         let week = week_of(self.now());
-        self.st().friends.iter().map(|f| f.secret().rendezvous(&me, week).onion_address()).collect()
+        self.st().friends.iter().filter(|f| !f.stale).map(|f| f.secret().rendezvous(&me, week).onion_address()).collect()
     }
 
     /// Stop hosting (going offline, or locking the vault).
     pub fn stop_listeners(&self) {
         self.inner.hosts.lock().unwrap().clear();
+        *self.inner.pairing.lock().unwrap() = None;
     }
 
     async fn serve(self, friend: Fingerprint, mut l: Listener) {
@@ -842,7 +1164,7 @@ impl<N: Net> Node<N> {
     pub async fn fetch_mailboxes(&self) -> Result<usize> {
         let (relay, me, friends) = {
             let st = self.st();
-            (st.relay.clone(), st.me(), st.friends.iter().map(|f| (f.fp, f.secret(), f.cursor)).collect::<Vec<_>>())
+            (st.relay.clone(), st.me(), st.friends.iter().filter(|f| !f.stale).map(|f| (f.fp, f.secret(), f.cursor)).collect::<Vec<_>>())
         };
         let Some(p) = relay else { return Ok(0) };
         let mut got = 0;
@@ -878,7 +1200,7 @@ impl<N: Net> Node<N> {
             let st = self.st();
             let mut t = st.previous_relay.clone();
             t.extend(st.relay.clone());
-            (st.me(), st.relay.clone(), t, st.friends.iter().map(|f| f.secret()).collect::<Vec<_>>())
+            (st.me(), st.relay.clone(), t, st.friends.iter().filter(|f| !f.stale).map(|f| f.secret()).collect::<Vec<_>>())
         };
         targets.dedup();
         let week = week_of(self.now());
@@ -985,7 +1307,72 @@ mod tests {
         assert_eq!(s.messages[0].image, None);
         // Saved again, it is the new format, and reads back the same.
         let again = s.to_bytes();
-        assert!(again.starts_with(STATE_V2));
+        assert!(again.starts_with(STATE_V3));
         assert_eq!(State::from_bytes(&again).unwrap().messages, s.messages);
+    }
+
+    fn quiet(state: State, net: &net::MemNet) -> Node<net::MemNet> {
+        let (n, mut rx) = Node::new(state, net.clone(), Arc::new(|| 1_790_000_000));
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        n
+    }
+
+    /// A friendship from before the post-quantum suite: the friend and what
+    /// was said are kept, nothing is sent or hosted for it, and pairing again
+    /// takes its place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_friend_from_before_post_quantum_is_kept_and_paired_again() {
+        let net = net::MemNet::default();
+        let bob = quiet(State::new("Bob"), &net);
+        let (bob_fp, bob_device) = (bob.fingerprint(), bob.st().key().public());
+        let msg = |id: u8, text: &str, status| Message { id: [id; 16], friend: bob_fp, text: text.into(), sent_ms: 5, status, image: None };
+        let old = v2::State {
+            device: DeviceKey::generate().to_bytes(),
+            name: "Alice".into(),
+            relay: None,
+            previous_relay: vec![],
+            friends: vec![v2::Friend {
+                fp: bob_fp,
+                name: "Bob".into(),
+                device: bob_device,
+                secret: [9; 32],
+                mls: b"{\"an old-suite group\":true}".to_vec(),
+                relay: None,
+                added_secs: 77,
+                last_seen_secs: Some(88),
+                cursor: 4,
+                acks: vec![[1; 16]],
+            }],
+            messages: vec![msg(2, "from before", Status::Delivered), msg(3, "never left", Status::Queued)],
+            pending: vec![Pending { token: [0; 16], mls: vec![1], created_secs: 1 }],
+        };
+        let mut bytes = STATE_V2.to_vec();
+        bytes.extend(postcard::to_stdvec(&old).unwrap());
+        let alice = quiet(State::from_bytes(&bytes).unwrap(), &net);
+
+        let f = &alice.friends()[0];
+        assert!(f.needs_pairing && f.name == "Bob");
+        assert_eq!(alice.messages(&bob_fp).len(), 2, "what was said is kept");
+        assert!(alice.st().pending.is_empty(), "cards of the old suite are dropped");
+        let err = alice.queue(&bob_fp, "hello").unwrap_err().to_string();
+        assert!(err.contains("pair again"), "{err}");
+        assert!(alice.deliver(&bob_fp).await.is_err());
+        alice.refresh_listeners().await.unwrap();
+        assert!(alice.debug_rendezvous_onions().is_empty(), "nothing is hosted for it");
+        // Saved and read again, it is still waiting.
+        assert!(State::from_bytes(&alice.snapshot()).unwrap().friends[0].stale);
+
+        // Pairing again replaces it; the history and the day they met stay.
+        let code = alice.my_pair_code().await.unwrap();
+        alice.refresh_pairing().await.unwrap();
+        bob.scan(&code).await.unwrap();
+        let f = &alice.friends()[0];
+        assert!(!f.needs_pairing);
+        assert_eq!(alice.friends().len(), 1);
+        assert_eq!(alice.st().friends[0].added_secs, 77);
+        assert_eq!(alice.messages(&bob_fp).len(), 2);
+        bob.refresh_listeners().await.unwrap();
+        alice.send(&bob_fp, "hello again").await.unwrap();
+        assert!(bob.messages(&alice.fingerprint()).iter().any(|m| m.text == "hello again"));
     }
 }

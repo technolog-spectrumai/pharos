@@ -27,7 +27,7 @@ let stop: (() => void) | null = null;
 
 const friend = computed(() => list.value.find((f) => f.id === current.value) ?? null);
 const length = computed(() => [...draft.value.trim()].length);
-const canSend = computed(() => !!current.value && length.value > 0 && length.value <= MAX);
+const canSend = computed(() => !!current.value && !friend.value?.needs_pairing && length.value > 0 && length.value <= MAX);
 
 function fail(e: unknown) {
   error.value = String(e);
@@ -156,6 +156,7 @@ const statusIcon: Record<api.Status, string> = {
 
 // ── pairing ─────────────────────────────────────────────────────────────────
 const pairing = ref(false);
+const myCode = ref("");
 const myCard = ref("");
 const pasted = ref("");
 const replyToShow = ref("");
@@ -168,7 +169,9 @@ async function openPairing() {
   pasted.value = "";
   pairNote.value = "";
   try {
-    myCard.value = await api.card();
+    const c = await api.card();
+    myCode.value = c.code;
+    myCard.value = c.text;
   } catch (e) {
     fail(e);
   }
@@ -178,7 +181,9 @@ async function usePasted(text = pasted.value) {
   pairNote.value = "";
   try {
     const kind = api.kindOf(text);
-    if (kind === "card") {
+    if (kind === "pair" || kind === "card") {
+      // A code is answered over Tor, on the friend's pairing onion: it can take a minute or two.
+      if (kind === "pair") pairNote.value = t("friends.pairing");
       const s = await api.scan(text);
       await refreshFriends();
       await open(s.friend);
@@ -186,7 +191,7 @@ async function usePasted(text = pasted.value) {
         replyToShow.value = s.reply;
         pairNote.value = t("friends.showReply", { name: s.name });
       } else {
-        pairNote.value = t("friends.pairedViaRelay", { name: s.name });
+        pairNote.value = t(kind === "pair" ? "friends.paired" : "friends.pairedViaRelay", { name: s.name });
       }
     } else if (kind === "relay") {
       // A Relay is not a friend: say where its code goes instead of failing.
@@ -276,7 +281,10 @@ async function removeCurrent() {
             <span aria-hidden="true" class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent-dark/25 font-bold uppercase">{{ f.name.slice(0, 1) }}</span>
             <span class="min-w-0 flex-1">
               <span class="block truncate">{{ f.name }}</span>
-              <span class="block truncate text-[11px] opacity-50">
+              <span v-if="f.needs_pairing" class="block truncate text-[11px] font-bold text-error-light dark:text-error-dark" :data-testid="`needs-pairing-${f.name}`">
+                {{ $t('friends.needsPairing') }}
+              </span>
+              <span v-else class="block truncate text-[11px] opacity-50">
                 {{ f.relay ? $t('friends.hasRelay') : $t('friends.directOnly') }}
               </span>
             </span>
@@ -334,6 +342,9 @@ async function removeCurrent() {
           </div>
         </div>
         <div class="border-t border-current/10 p-3">
+          <p v-if="friend.needs_pairing" class="mb-2 rounded border border-error-light/40 p-2 text-sm" role="status" data-testid="pair-again">
+            {{ $t('friends.pairAgain', { name: friend.name }) }}
+          </p>
           <div v-if="length > MAX * 0.8" class="mb-1 text-right text-[11px] tabular-nums" data-testid="length" :class="length > MAX ? 'font-bold text-error-light' : 'opacity-50'">
             {{ $t('chat.length', { n: length, max: MAX }) }}
           </div>
@@ -377,13 +388,14 @@ async function removeCurrent() {
         <section v-if="!replyToShow" class="space-y-2">
           <h3 class="font-bold">{{ $t('friends.step1') }}</h3>
           <p class="text-sm opacity-70">{{ $t('friends.step1Help') }}</p>
-          <div v-if="myCard" class="flex justify-center"><OyaQrCode :value="myCard" :size="260" :alt="$t('friends.cardQr')" /></div>
-          <OyaCopyField v-if="myCard" :value="myCard" mono />
+          <div v-if="myCode" class="flex justify-center"><OyaQrCode :value="myCode" :size="260" :alt="$t('friends.cardQr')" /></div>
+          <p class="text-sm opacity-70">{{ $t('friends.cardTextHelp') }}</p>
+          <OyaCopyField v-if="myCard" :value="myCard" mono data-testid="my-card-text" />
           <p class="text-xs opacity-60">{{ $t('friends.fingerprintCheck', { fp: me?.fingerprint ?? '' }) }}</p>
         </section>
         <section v-else class="space-y-2">
           <h3 class="font-bold">{{ $t('friends.replyTitle') }}</h3>
-          <div class="flex justify-center"><OyaQrCode :value="replyToShow" :size="300" :alt="$t('friends.replyQr')" /></div>
+          <p class="text-sm opacity-70">{{ $t('friends.replyHelp') }}</p>
           <OyaCopyField :value="replyToShow" mono />
         </section>
         <section class="space-y-2">

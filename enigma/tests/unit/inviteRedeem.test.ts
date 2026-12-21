@@ -135,6 +135,7 @@ describe("redeeming an invitation", () => {
       ["INVITE_UNREACHABLE", "invite.errUnreachable"],
       ["INVITE_ADMIT_FAILED", "invite.errAdmitFailed"],
       ["INVITE_VERSION", "invite.errVersion"],
+      ["INVITE_OLD", "invite.errOld"],
     ];
     for (const [code, key] of cases) {
       invokeMock.mockImplementation(async (cmd: string) => {

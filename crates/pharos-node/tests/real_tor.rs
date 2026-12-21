@@ -18,8 +18,13 @@ async fn two_nodes_over_real_tor() {
     eprintln!("bootstrapped in {:?}", t0.elapsed());
     let (alice, _ra) = Node::new(State::new("Alice"), ta, pharos_node::system_clock());
     let (bob, _rb) = Node::new(State::new("Bob"), tb, pharos_node::system_clock());
-    let s = bob.scan_card(&alice.my_card().unwrap()).await.unwrap();
-    alice.accept_reply(&s.reply.unwrap()).unwrap();
+    // By code, as the QR does it: the card and the reply cross Alice's pairing
+    // onion, which Bob keeps dialling while Tor announces it.
+    let code = alice.my_pair_code().await.unwrap();
+    alice.refresh_pairing().await.unwrap();
+    bob.set_pairing_patience(600);
+    let s = bob.scan(&code).await.unwrap();
+    assert!(s.reply.is_none());
     bob.refresh_listeners().await.unwrap();
     eprintln!("bob's onion is up after {:?}; publishing takes a while", t0.elapsed());
     let fb = bob.fingerprint();

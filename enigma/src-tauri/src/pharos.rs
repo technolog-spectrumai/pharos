@@ -202,9 +202,19 @@ pub async fn pharos_set_relay(app: AppHandle, text: Option<String>) -> Result<Me
     Ok(me_of(&n))
 }
 
+/// What to show a friend: `code` as the QR (short; it works while this Enigma
+/// runs, until someone pairs with it or a day passes), `text` as the whole
+/// card to send (too long for a QR since the post-quantum key package).
+#[derive(Serialize)]
+pub struct CardView {
+    code: String,
+    text: String,
+}
+
 #[tauri::command]
-pub async fn pharos_card(app: AppHandle) -> Result<String, String> {
-    node(&app).await?.my_card().map_err(|e| e.to_string())
+pub async fn pharos_card(app: AppHandle) -> Result<CardView, String> {
+    let n = node(&app).await?;
+    Ok(CardView { code: n.my_pair_code().await.map_err(|e| e.to_string())?, text: n.my_card().map_err(|e| e.to_string())? })
 }
 
 #[derive(Serialize)]
@@ -216,7 +226,7 @@ pub struct ScanView {
 
 #[tauri::command]
 pub async fn pharos_scan(app: AppHandle, text: String) -> Result<ScanView, String> {
-    let s = node(&app).await?.scan_card(&text).await.map_err(|e| e.to_string())?;
+    let s = node(&app).await?.scan(&text).await.map_err(|e| e.to_string())?;
     Ok(ScanView { friend: pharos_node::hex(&s.friend), name: s.name, reply: s.reply })
 }
 

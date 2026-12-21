@@ -16,6 +16,8 @@ export interface Friend {
   fingerprint: string;
   relay: string | null;
   last_seen_secs: number | null;
+  /** From before post-quantum encryption: pair again to write to them. */
+  needs_pairing?: boolean;
 }
 export interface Msg {
   id: string;
@@ -29,8 +31,14 @@ export interface Msg {
 export interface Scan {
   friend: string;
   name: string;
-  /** Show this back to the friend: it could not be left on their Relay. */
+  /** Send this back to the friend as text: it could not be left on their Relay. */
   reply: string | null;
+}
+export interface Card {
+  /** For the QR code: short. Works while Enigma runs, once, for a day. */
+  code: string;
+  /** The whole card, to send as text; too long for a QR code. */
+  text: string;
 }
 
 export const start = (name?: string) => invoke<Me>("pharos_start", { name: name ?? null });
@@ -38,7 +46,7 @@ export const me = () => invoke<Me>("pharos_me");
 export const setName = (name: string) => invoke<Me>("pharos_set_name", { name });
 /** `text`: a Relay code (`pharos-relay:…`, from its page) or its .onion address; empty for none. */
 export const setRelay = (text: string | null) => invoke<Me>("pharos_set_relay", { text });
-export const card = () => invoke<string>("pharos_card");
+export const card = () => invoke<Card>("pharos_card");
 export const scan = (text: string) => invoke<Scan>("pharos_scan", { text });
 export const accept = (text: string) => invoke<string>("pharos_accept", { text });
 export const friends = () => invoke<Friend[]>("pharos_friends");
@@ -69,10 +77,12 @@ export async function onEvents(h: {
   return () => u.forEach((f) => f());
 }
 
-/** "pharos-card:…", "pharos-reply:…" or "pharos-relay:…": what a scanned or
- *  pasted text is. Any case: a QR reader may upper-case it all. */
-export function kindOf(text: string): "card" | "reply" | "relay" | null {
+/** "pharos-pair:…" (the QR), "pharos-card:…", "pharos-reply:…" or
+ *  "pharos-relay:…": what a scanned or pasted text is. Any case: a QR reader
+ *  may upper-case it all. */
+export function kindOf(text: string): "pair" | "card" | "reply" | "relay" | null {
   const t = text.trim().toLowerCase();
+  if (t.startsWith("pharos-pair:")) return "pair";
   if (t.startsWith("pharos-card:")) return "card";
   if (t.startsWith("pharos-reply:")) return "reply";
   if (t.startsWith("pharos-relay:")) return "relay";

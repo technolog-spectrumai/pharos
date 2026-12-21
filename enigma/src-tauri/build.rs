@@ -93,6 +93,7 @@ struct NetworkSection {
 /// into the generated module (it also catches the crates changing under a
 /// stale YAML). Extend together with rotor_core's `ciphersuite_name`.
 const KNOWN_MLS_SUITES: &[&str] = &[
+    "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
     "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
     "MLS_128_DHKEMP256_AES128GCM_SHA256_P256",
     "MLS_256_DHKEMX448_CHACHA20POLY1305_SHA512_Ed448",
