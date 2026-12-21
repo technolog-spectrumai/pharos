@@ -18,6 +18,9 @@ const KEY: &str = "state";
 const IMG_NS: &str = "pharos-img";
 /// The owner's key to our Relay's status, as in the Tauri app.
 const OWNER: &str = "relay-owner";
+/// What our Relay's code called it (`onion`, a line break, the name), to
+/// show the same code again.
+const RELAY_NAME: &str = "relay-name";
 
 /// Argon2id costs for a new vault: `enigma/src-tauri/build_config.yaml`.
 pub const KDF: gervasius::KdfParams = gervasius::KdfParams { m_cost_kib: 65536, t_cost: 3, p_cost: 4, out_len: 32 };
@@ -178,7 +181,12 @@ pub async fn take_code<N: Net>(vault: &Vault, node: &Node<N>, text: &str) -> Res
 pub async fn set_relay<N: Net>(vault: &Vault, node: &Node<N>, text: &str) -> Result<()> {
     let target = pharos_node::parse_relay(text)?;
     let owner = target.as_ref().and_then(|t| t.owner.clone());
+    let named = target.as_ref().and_then(|t| t.name.as_ref().map(|n| format!("{}\n{n}", t.onion)));
     node.set_relay(target.map(|t| t.onion)).await?;
+    // A bare address carries no name: one learnt earlier for it is kept.
+    if let Some(named) = named {
+        vault.put(NS, RELAY_NAME, named.as_bytes())?;
+    }
     match owner {
         Some(key) => vault.put(NS, OWNER, &key.to_bytes())?,
         None if owner_key(vault, node).is_none() => {
@@ -187,6 +195,16 @@ pub async fn set_relay<N: Net>(vault: &Vault, node: &Node<N>, text: &str) -> Res
         None => {}
     }
     Ok(())
+}
+
+/// Our Relay's code (`pharos-relay:…`), to show as a QR code to another of
+/// your devices or to a friend who may use the same Relay. It is the public
+/// code, the one on the Relay's page — never the owner's.
+pub fn relay_code<N: Net>(vault: &Vault, node: &Node<N>) -> Option<String> {
+    let onion = node.relay()?;
+    let saved = vault.get(NS, RELAY_NAME).ok().flatten().and_then(|b| String::from_utf8(b).ok());
+    let name = saved.as_deref().and_then(|s| s.split_once('\n')).filter(|(o, _)| *o == onion).map(|(_, n)| n).unwrap_or("Relay");
+    Some(pharos_id::RelayCode::new(&onion, name).ok()?.to_text())
 }
 
 /// The stored owner's key, if it is for the Relay in use.

@@ -15,7 +15,9 @@ so what a camera writes beside the pixels (place, time, device) is not sent.
 
 "Relay" (beside "Lock") is where you give Enigma your Relay — its code, its
 owner's code or its address, typed, pasted or from a picture — and, with the
-owner's code (`relay owner` on the Relay), see how full it is.
+owner's code (`relay owner` on the Relay), see how full it is. The screen
+also shows your Relay's code as a QR picture, to scan with another device or
+save as a PNG; that is always the public code, never the owner's.
 
 It does not have yet: QR by camera, pasting a picture, Polish, idle lock,
 the panic code, the wipe after wrong passphrases. Do not keep anything in it that matters.

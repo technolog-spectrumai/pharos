@@ -462,3 +462,12 @@ package with its own profile folder, so nothing of the Tauri Enigma changes.
   real Relay in the process and prints its two codes, so the page can be
   tried without Tor; that is why `enigma-slint` depends on the `relay`
   crate on desktop (not on Android). English only, like the rest of the trial.
+- **The Relay's code as a QR picture** (the owner: "The relay should display
+  a qr code as image"; read as: on the trial's Relay screen — Relay's own
+  page and `relay code --png` already had one). What is drawn is always the
+  public code, rebuilt from the address in use; the owner's code is never
+  shown again after it is taken. The name in the code is the one the Relay
+  was given with (kept in the vault under `pharos/relay-name`); a Relay
+  given by bare address, or before this change, shows as "Relay". The name
+  is a label only: the address in the code is what counts.
+

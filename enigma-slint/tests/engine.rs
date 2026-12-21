@@ -227,6 +227,12 @@ async fn the_owners_code_gives_the_relay_and_its_status() {
     assert!(engine::owner_key(&p.vault, node).is_none());
     assert!(engine::relay_status(&p.vault, node).await.unwrap_err().to_string().contains("owner's code"));
 
+    // Its code can be shown again, name and all, and reads back from its picture.
+    assert_eq!(engine::relay_code(&p.vault, node).unwrap(), code);
+    let picture = dir.path().join("relay.png");
+    std::fs::write(&picture, pharos_qr::png(&code).unwrap()).unwrap();
+    assert_eq!(read_picture(&picture).unwrap(), code);
+
     // The owner's code: the same Relay, and now the status.
     engine::set_relay(&p.vault, node, &owner_code).await.unwrap();
     assert_eq!(node.relay().unwrap(), onion);
@@ -236,8 +242,10 @@ async fn the_owners_code_gives_the_relay_and_its_status() {
     // Its bare address again keeps the key; no Relay drops it, for good.
     engine::set_relay(&p.vault, node, &onion).await.unwrap();
     assert!(engine::owner_key(&p.vault, node).is_some());
+    // What is shown is always the public code, never the owner's.
+    assert_eq!(engine::relay_code(&p.vault, node).unwrap(), code);
     engine::set_relay(&p.vault, node, "").await.unwrap();
-    assert_eq!(node.relay(), None);
+    assert_eq!((node.relay(), engine::relay_code(&p.vault, node)), (None, None));
     engine::set_relay(&p.vault, node, &code).await.unwrap();
     assert!(engine::owner_key(&p.vault, node).is_none());
     p.session.stop();

@@ -87,6 +87,8 @@ pub fn run(opts: Options) -> Result<()> {
         ui.set_pairing(false);
         ui.set_relay_open(false);
         ui.set_relay_onion("".into());
+        ui.set_relay_code("".into());
+        ui.set_relay_qr(Default::default());
         ui.set_relay_owner(false);
         ui.set_relay_note("".into());
         ui.set_relay_status(ModelRc::default());
@@ -324,11 +326,24 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
             let code = c1.ui.unwrap().get_pair_code().to_string();
             let c2 = c1.clone();
             c1.rt.spawn(async move {
-                let Some(path) = pick_save().await else { return };
+                let Some(path) = pick_save("Save your pairing code", "enigma-pairing-code.png").await else { return };
                 let done = pharos_qr::png(&code).and_then(|png| Ok(std::fs::write(&path, png)?));
                 match done {
                     Ok(()) => pair_note(&c2, format!("Saved to {}.", path.display()), false),
                     Err(e) => pair_note(&c2, sentence(&e), true),
+                }
+            });
+        });
+        let c1 = c.clone();
+        ui.on_relay_save_qr(move || {
+            let code = c1.ui.unwrap().get_relay_code().to_string();
+            let c2 = c1.clone();
+            c1.rt.spawn(async move {
+                let Some(path) = pick_save("Save your Relay's code", "relay-code.png").await else { return };
+                let done = pharos_qr::png(&code).and_then(|png| Ok(std::fs::write(&path, png)?));
+                match done {
+                    Ok(()) => relay_note(&c2, format!("Saved to {}.", path.display()), false),
+                    Err(e) => relay_note(&c2, sentence(&e), true),
                 }
             });
         });
@@ -370,6 +385,12 @@ fn take<N: Net>(ctx: &Arc<Ctx>, node: &Node<N>, text: String) {
 /// The Relay in use and whether its status is ours to read; main thread.
 fn show_relay<N: Net>(ctx: &Arc<Ctx>, node: &Node<N>, ui: &AppWindow) {
     ui.set_relay_onion(node.relay().unwrap_or_default().into());
+    let code = engine::relay_code(&ctx.vault, node).unwrap_or_default();
+    match pharos_qr::Qr::new(&code).map(|q| q.grey(4, 2)) {
+        Ok((side, grey)) if !code.is_empty() => ui.set_relay_qr(grey_image(side, &grey)),
+        _ => ui.set_relay_qr(Default::default()),
+    }
+    ui.set_relay_code(code.into());
     ui.set_relay_owner(engine::owner_key(&ctx.vault, node).is_some());
 }
 
@@ -545,8 +566,8 @@ async fn pick_picture(title: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "android"))]
-async fn pick_save() -> Option<PathBuf> {
-    let f = rfd::AsyncFileDialog::new().set_title("Save your pairing code").set_file_name("enigma-pairing-code.png").add_filter("PNG", &["png"]).save_file().await?;
+async fn pick_save(title: &str, name: &str) -> Option<PathBuf> {
+    let f = rfd::AsyncFileDialog::new().set_title(title).set_file_name(name).add_filter("PNG", &["png"]).save_file().await?;
     Some(f.path().to_path_buf())
 }
 
@@ -557,7 +578,7 @@ async fn pick_picture(_title: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "android")]
-async fn pick_save() -> Option<PathBuf> {
+async fn pick_save(_title: &str, _name: &str) -> Option<PathBuf> {
     None
 }
 
@@ -628,8 +649,14 @@ mod tests {
         one(&ui, "Relay code").set_accessible_value("pharos-owner:ABC");
         one(&ui, "Use").invoke_accessible_default_action();
 
-        // The Relay by its public code: no status, and why.
+        // The Relay by its public code: no status, and why. Its code is shown as a QR picture.
+        assert_eq!(has("Your Relay's code as a QR code"), 0);
         ui.set_relay_onion("abc.onion".into());
+        ui.set_relay_code("pharos-relay:ABC".into());
+        assert_eq!(has("Your Relay's code as a QR code"), 1);
+        let a = asked.clone();
+        ui.on_relay_save_qr(move || a.borrow_mut().push("save qr".into()));
+        one(&ui, "Save the Relay's code as PNG").invoke_accessible_default_action();
         assert_eq!((has("Relay abc.onion"), has("Stop using it"), has("Ask again")), (1, 1, 0));
 
         // With the owner's code: the lines, one of them a warning.
@@ -644,7 +671,7 @@ mod tests {
         ui.set_relay_status_error("The Relay does not accept this owner's code.".into());
         assert_eq!((has("Waiting: 7 messages (1.5 MB)."), has("The Relay does not accept this owner's code.")), (0, 1));
 
-        assert_eq!(*asked.borrow(), ["opened", "save pharos-owner:ABC", "refresh", "remove"]);
+        assert_eq!(*asked.borrow(), ["opened", "save pharos-owner:ABC", "save qr", "refresh", "remove"]);
     }
 
     /// The main screen shows what the engine hands it, and a click opens a friend.

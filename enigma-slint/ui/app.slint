@@ -411,6 +411,9 @@ component Pairing inherits Rectangle {
 component RelayPage inherits Rectangle {
     // The Relay in use ("" for none) and whether we hold its owner's code.
     in property <string> onion;
+    // Its public code, and that code as a QR picture.
+    in property <string> relay-code;
+    in property <image> qr;
     in property <bool> owner;
     in property <bool> busy;
     in property <string> note;
@@ -423,6 +426,8 @@ component RelayPage inherits Rectangle {
     callback remove();
     callback from-picture();
     callback refresh();
+    callback save-qr();
+    callback copy(string);
 
     // An owner's code is a secret: it leaves the field once it is taken.
     changed busy => {
@@ -467,6 +472,52 @@ component RelayPage inherits Rectangle {
                 accessible-label: root.onion == "" ? "No Relay" : "Relay " + root.onion;
             }
 
+            if root.relay-code != "": HorizontalLayout {
+                spacing: 16px;
+                alignment: start;
+                Rectangle {
+                    width: 196px;
+                    height: 196px;
+                    background: white;
+                    border-radius: 8px;
+                    Image {
+                        source: root.qr;
+                        width: 184px;
+                        height: 184px;
+                        image-rendering: pixelated;
+                        accessible-role: image;
+                        accessible-label: "Your Relay's code as a QR code";
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    Note {
+                        text: "Its code, for another device of yours. It is the one on the Relay's page: it gives no access to its status.";
+                        max-width: 340px;
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        Button {
+                            text: "Copy code";
+                            clicked => {
+                                root.copy(root.relay-code);
+                            }
+                        }
+
+                        Button {
+                            text: "Save as PNG…";
+                            accessible-label: "Save the Relay's code as PNG";
+                            clicked => {
+                                root.save-qr();
+                            }
+                        }
+                    }
+                }
+            }
             HorizontalLayout {
                 spacing: 10px;
                 code := LineEdit {
@@ -597,6 +648,8 @@ export component AppWindow inherits Window {
     in property <bool> pair-busy;
     in-out property <bool> relay-open;
     in property <string> relay-onion;
+    in property <string> relay-code;
+    in property <image> relay-qr;
     in property <bool> relay-owner;
     in property <bool> relay-busy;
     in property <string> relay-note;
@@ -620,6 +673,7 @@ export component AppWindow inherits Window {
     callback relay-remove();
     callback relay-from-picture();
     callback relay-refresh();
+    callback relay-save-qr();
 
     // Show the newest message.
     public function to-end() {
@@ -880,6 +934,8 @@ export component AppWindow inherits Window {
 
     if root.screen == Screen.main && root.relay-open: RelayPage {
         onion: root.relay-onion;
+        relay-code: root.relay-code;
+        qr: root.relay-qr;
         owner: root.relay-owner;
         busy: root.relay-busy;
         note: root.relay-note;
@@ -901,6 +957,12 @@ export component AppWindow inherits Window {
         }
         refresh => {
             root.relay-refresh();
+        }
+        save-qr => {
+            root.relay-save-qr();
+        }
+        copy(t) => {
+            root.copy(t);
         }
     }
     if root.screen == Screen.main && root.pairing: Pairing {
