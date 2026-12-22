@@ -10,6 +10,8 @@
 //! does not yet have that app's guards (wipe after wrong passphrases, panic
 //! code, idle lock).
 
+#[cfg(target_os = "android")]
+mod android;
 pub mod engine;
 mod window;
 
@@ -25,6 +27,7 @@ pub fn default_data_dir() -> anyhow::Result<std::path::PathBuf> {
 #[no_mangle]
 fn android_main(app: slint::android::AndroidApp) {
     let data = app.internal_data_path().unwrap_or_else(|| "/data/local/tmp".into());
+    android::init(&app);
     slint::android::init(app).expect("the Android backend");
     if let Err(e) = run(Options { data, mode: Mode::Tor }) {
         eprintln!("enigma: {e}");

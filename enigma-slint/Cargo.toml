@@ -45,6 +45,8 @@ tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1.19", features = ["backend-android-activity-06"] }
+# Calls into android/java/…/MainActivity.java: the system's file picker.
+jni = "0.21"
 
 [build-dependencies]
 slint-build = "1.19"
@@ -67,6 +69,11 @@ target_sdk_version = 34
 
 [package.metadata.android.application]
 label = "Enigma27 Slint trial"
+# The APK carries Java: android/build-apk.sh adds it (cargo-apk alone cannot).
+has_code = true
+
+[package.metadata.android.application.activity]
+name = ".MainActivity"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"

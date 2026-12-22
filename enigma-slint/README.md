@@ -48,14 +48,21 @@ With the Android SDK (platform 34, build-tools 35 for JDK 21), an NDK,
 
 ```sh
 cd enigma-slint
-ANDROID_HOME=… ANDROID_NDK_ROOT=… cargo apk build --lib            # debug APK
+ANDROID_HOME=… ANDROID_NDK_ROOT=… android/build-apk.sh             # debug APK
 CARGO_APK_RELEASE_KEYSTORE=… CARGO_APK_RELEASE_KEYSTORE_PASSWORD=… \
-ANDROID_HOME=… ANDROID_NDK_ROOT=… cargo apk build --lib --release  # release APK
+ANDROID_HOME=… ANDROID_NDK_ROOT=… android/build-apk.sh --release   # release APK
 ```
 
+Use the script, not `cargo apk build` alone: the app's activity is a small
+Java class (`android/java`, the system's file picker), which the script
+compiles and adds to the APK. An APK from `cargo apk` alone lacks it and
+does not start.
+
 The APK installs beside Enigma27 under its own name ("Enigma27 Slint
-trial", `com.spectrumaipl.enigma.slinttrial`). On Android "From a picture…"
-"Picture…" and "Save as PNG…" do nothing yet.
+trial", `com.spectrumaipl.enigma.slinttrial`). "Picture…" and "From a
+picture…" open the system's file picker; no permission is asked for, and
+the chosen picture is read into memory only. "Save as PNG…" does nothing
+on Android yet.
 
 ## Licence
 

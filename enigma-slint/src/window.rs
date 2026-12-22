@@ -234,8 +234,8 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
             c1.ui.unwrap().set_talk_note("".into());
             let (c2, n) = (c1.clone(), n.clone());
             c1.rt.spawn(async move {
-                let Some(path) = pick_picture("A picture to send").await else { return };
-                let fitted = tokio::task::spawn_blocking(move || engine::fit_picture_file(&path)).await;
+                let Some(picked) = pick_picture("A picture to send").await else { return };
+                let fitted = tokio::task::spawn_blocking(move || engine::fit_picture(&picked?)).await;
                 let queued = match fitted {
                     Ok(Ok(f)) => n.queue_image(&fp, f.mime, f.data).map(|_| ()),
                     Ok(Err(e)) => Err(e),
@@ -293,8 +293,8 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
         ui.on_relay_from_picture(move || {
             let (c2, n) = (c1.clone(), n.clone());
             c1.rt.spawn(async move {
-                let Some(path) = pick_picture("A picture of the Relay's QR code").await else { return };
-                match tokio::task::spawn_blocking(move || engine::read_picture(&path)).await {
+                let Some(picked) = pick_picture("A picture of the Relay's QR code").await else { return };
+                match tokio::task::spawn_blocking(move || pharos_qr::read_image(&picked?)).await {
                     Ok(Ok(text)) => {
                         let c3 = c2.clone();
                         c2.ui(move |_| use_relay(&c3, &n, text));
@@ -309,8 +309,8 @@ fn attach<N: Net>(ctx: &Arc<Ctx>, net: N, name: &str, round: Duration) -> Result
         ui.on_from_picture(move || {
             let (c2, n) = (c1.clone(), n.clone());
             c1.rt.spawn(async move {
-                let Some(path) = pick_picture("A picture of a QR code").await else { return };
-                match tokio::task::spawn_blocking(move || engine::read_picture(&path)).await {
+                let Some(picked) = pick_picture("A picture of a QR code").await else { return };
+                match tokio::task::spawn_blocking(move || pharos_qr::read_image(&picked?)).await {
                     Ok(Ok(text)) => {
                         let c3 = c2.clone();
                         c2.ui(move |_| take(&c3, &n, text));
@@ -559,10 +559,12 @@ fn sentence(e: &anyhow::Error) -> String {
     }
 }
 
+/// A picture the person chooses: its bytes, or `None` when they choose none.
 #[cfg(not(target_os = "android"))]
-async fn pick_picture(title: &str) -> Option<PathBuf> {
+async fn pick_picture(title: &str) -> Option<anyhow::Result<Vec<u8>>> {
     let f = rfd::AsyncFileDialog::new().set_title(title).add_filter("Pictures", &["png", "jpg", "jpeg", "webp"]).pick_file().await?;
-    Some(f.path().to_path_buf())
+    let path = f.path().to_path_buf();
+    Some(tokio::task::spawn_blocking(move || engine::picture_file(&path)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("the picture could not be read"))))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -571,12 +573,13 @@ async fn pick_save(title: &str, name: &str) -> Option<PathBuf> {
     Some(f.path().to_path_buf())
 }
 
-// Android has no file dialog here yet: Stage 9 (the system picker, by JNI).
+// Android: the system's own picker (see android.rs). It shows no title.
 #[cfg(target_os = "android")]
-async fn pick_picture(_title: &str) -> Option<PathBuf> {
-    None
+async fn pick_picture(_title: &str) -> Option<anyhow::Result<Vec<u8>>> {
+    crate::android::pick_picture().await
 }
 
+// Saving a file on Android is not built yet (Stage 9).
 #[cfg(target_os = "android")]
 async fn pick_save(_title: &str, _name: &str) -> Option<PathBuf> {
     None

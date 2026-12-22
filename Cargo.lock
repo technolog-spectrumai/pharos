@@ -2803,6 +2803,7 @@ dependencies = [
  "gervasius",
  "i-slint-backend-testing",
  "image",
+ "jni 0.21.1",
  "pharos-id",
  "pharos-node",
  "pharos-qr",

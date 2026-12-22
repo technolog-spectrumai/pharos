@@ -471,3 +471,25 @@ package with its own profile folder, so nothing of the Tauri Enigma changes.
   given by bare address, or before this change, shows as "Relay". The name
   is a label only: the address in the code is what counts.
 
+- **Android file picker (8.12).** "Picture…" and "From a picture…" now work
+  on Android through the system's own picker (`ACTION_OPEN_DOCUMENT`, type
+  `image/*`). Native code cannot receive an activity's result, so the app's
+  activity is now `MainActivity.java`, a `NativeActivity` with two additions:
+  `pickPicture()` and `onActivityResult`, which reads the chosen picture
+  into memory (32 MiB limit, as on desktop) and calls into Rust
+  (`src/android.rs`, bound with `RegisterNatives`, since Android does not
+  look up native methods in a library that `NativeActivity` loaded).
+  - No permission is added: the picker runs in the system's process and
+    grants this one picture. Nothing is written to storage; the bytes go
+    through `fit_picture`, which encodes them anew (no camera metadata).
+  - cargo-apk cannot package Java, so `android/build-apk.sh` runs it, then
+    compiles the class (javac, d8), adds `classes.dex` to the APK cargo-apk
+    left unaligned, aligns and signs. The manifest says `hasCode` and names
+    `.MainActivity`, so an APK from `cargo apk` alone does not start.
+  - A Fragment loaded from memory (the way Slint loads its own Java) was
+    the alternative with no build step; refused because Android re-creates
+    fragments by class name after it kills a background app, and would not
+    find a class that is not in the APK.
+  - Checked here: it compiles, the APK holds the class and the manifest
+    names it. NOT checked: running it — this machine has no phone and
+    cannot run an emulator. "Save as PNG…" on Android is still missing.

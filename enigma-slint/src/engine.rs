@@ -26,7 +26,7 @@ const RELAY_NAME: &str = "relay-name";
 pub const KDF: gervasius::KdfParams = gervasius::KdfParams { m_cost_kib: 65536, t_cost: 3, p_cost: 4, out_len: 32 };
 
 /// The largest picture file looked at for a QR code.
-const PICTURE_MAX: u64 = 32 * 1024 * 1024;
+pub const PICTURE_MAX: u64 = 32 * 1024 * 1024;
 
 /// A profile's sealed store.
 #[derive(Clone)]
@@ -281,11 +281,16 @@ pub fn span_text(secs: u64) -> String {
 
 /// The text of the QR code in a picture file (PNG, JPEG or WebP).
 pub fn read_picture(path: &Path) -> Result<String> {
+    pharos_qr::read_image(&picture_file(path)?)
+}
+
+/// A picture file's bytes, refused when the file is too large to be one.
+pub fn picture_file(path: &Path) -> Result<Vec<u8>> {
     let size = std::fs::metadata(path).map_err(|e| anyhow!("cannot open the picture: {e}"))?.len();
     if size > PICTURE_MAX {
         bail!("the picture is too large (over 32 MiB)");
     }
-    pharos_qr::read_image(&std::fs::read(path)?)
+    Ok(std::fs::read(path)?)
 }
 
 /// A picture made small enough to send.
@@ -365,11 +370,7 @@ pub fn fit_picture(bytes: &[u8]) -> Result<Fitted> {
 
 /// A picture file made sendable.
 pub fn fit_picture_file(path: &Path) -> Result<Fitted> {
-    let size = std::fs::metadata(path).map_err(|e| anyhow!("cannot open the picture: {e}"))?.len();
-    if size > PICTURE_MAX {
-        bail!("the picture is too large (over 32 MiB)");
-    }
-    fit_picture(&std::fs::read(path)?)
+    fit_picture(&picture_file(path)?)
 }
 
 /// A message's picture as pixels to show: width, height, RGBA.
