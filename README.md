@@ -30,6 +30,7 @@ history, and cut down to this one purpose. (Until 2026-11-05 Vesper was called E
 | `crates/pharos-node` | Enigma' engine without the window, tested end to end |
 | `crates/{rotor,gervasius,protasius,ferrozine}` | From Vesper: MLS, crypto primitives, the vault |
 
+- The whole of it, with screenshots: [pharos.md](pharos.md); how it got here: [pharos_history.md](pharos_history.md)
 - How it works on the wire: [PROTOCOL.md](PROTOCOL.md)
 - Who learns what: [SECURITY.md](SECURITY.md)
 
